@@ -20,16 +20,19 @@ import type {
   StudioLightingPreset,
   GraphicDecal,
   InternalLine,
+  ReferenceImage,
 } from '../types/cad';
 import {
   FABRIC_PRESETS,
   GARMENT_TEMPLATES,
   STITCH_PRESETS,
 } from '../utils/patternPresets';
-import { arrangePatternPieces, scalePatternPiece, getSeamSegment } from '../utils/patternGeometry';
+import { arrangePatternPieces, scalePatternPiece, rotatePatternOutline, getSeamSegment, getPatternEdgeLength } from '../utils/patternGeometry';
+import { buildBoundarySeams, getSeamKey, upsertSeamBatch, type BoundarySelection } from '../utils/seamChains';
 
 import { cutPattern } from '../utils/patternCut';
-import { splitPatternEdge, splitEdgeSeams, deleteVertexSeams } from '../utils/patternTopology';
+import { splitPatternEdge, splitEdgeSeams, deleteVertexSeams, deleteVertexCutting } from '../utils/patternTopology';
+import { adjustPattern, type PatternAdjustment } from '../utils/patternAdjust';
 import { createDefaultProject, normalizeProject, normalizePatternPiece } from '../utils/projectData';
 
 type ProjectPersistence = (projects: CloProject[]) => Promise<void>;
@@ -45,6 +48,7 @@ function projectDesignState(project: CloProject) {
     colorZones: project.colorZones || Object.fromEntries(
       ['body', 'collar', 'sleeves', 'leftSleeve', 'rightSleeve', 'pocket', 'hem', 'cuffs', 'hood'].map((zone) => [zone, color])),
     decals: project.decals || [],
+    referenceImages: project.referenceImages || [],
     canvasViewMode: project.canvasViewMode || 'pieces',
     mockupScene: project.mockupScene || 'ghost',
     selectedDecalId: null,
@@ -79,9 +83,9 @@ function debouncedSaveProjects(_projects: CloProject[], _activeId: string) {
 }
 
 type HistoryStep = Pick<CloState, 'pieces' | 'seams' | 'currentMaterial' | 'customColor' | 'activeTemplateId'
-  | 'avatar' | 'avatar2D' | 'stitchSettings' | 'colorZones' | 'decals'>;
+  | 'avatar' | 'avatar2D' | 'stitchSettings' | 'colorZones' | 'decals' | 'referenceImages'>;
 const designKeys = ['pieces', 'seams', 'currentMaterial', 'customColor', 'activeTemplateId', 'avatar', 'avatar2D',
-  'stitchSettings', 'colorZones', 'decals'] as const;
+  'stitchSettings', 'colorZones', 'decals', 'referenceImages'] as const;
 function designSnapshot(state: CloState): HistoryStep {
   return Object.fromEntries(designKeys.map((key) => [key, state[key]])) as unknown as HistoryStep;
 }
@@ -160,9 +164,11 @@ interface CloState {
   scalePiece: (pieceId: string, factorX: number, factorY?: number) => void;
   scalePieces: (pieceIds: string[], factorX: number, factorY?: number) => void;
   arrangePieces: () => void;
+  adjustPatternSize: (options: PatternAdjustment) => number;
   addVertexToEdge: (pieceId: string, edgeIndex: number, newPoint: { x: number; y: number }, param?: number) => void;
   updatePieceShape: (id: string, points: Point2D[], edgeCurvatures?: Record<number, EdgeCurvature>, internalLines?: InternalLine[], cutting?: PatternPiece['cutting']) => void;
-  updatePieceDetails: (id: string, details: Pick<PatternPiece, 'name' | 'role' | 'cutting' | 'placement'>) => void;
+  updatePieceDetails: (id: string, details: Partial<Pick<PatternPiece, 'name' | 'role' | 'cutting' | 'placement' | 'points' | 'edgeCurvatures'>>) => void;
+  rotatePieceOrientation: (id: string, degrees: number) => void;
   deleteVertex: (pieceId: string, vertexIndex: number) => void;
   curveEdge: (pieceId: string, edgeIndex: number, curvatureAmount: number) => void;
   setEdgeCurvature: (pieceId: string, edgeIndex: number, curvature: EdgeCurvature | null) => void;
@@ -177,13 +183,21 @@ interface CloState {
   addCustomPiece: (name: string, points: { x: number; y: number }[], position?: { x: number; y: number }) => void;
 
   // Graphic / Stamp Layers (Photoshop style)
-  addGraphicLayer: (pieceId: string, graphic: Omit<GraphicLayer, 'id'>) => void;
+  addGraphicLayer: (pieceId: string, graphic: Omit<GraphicLayer, 'id'>) => string;
   updateGraphicLayer: (pieceId: string, graphicId: string, partial: Partial<GraphicLayer>) => void;
   removeGraphicLayer: (pieceId: string, graphicId: string) => void;
+  setPieceFillColor: (pieceId: string, fillColor: string | null) => void;
+  reorderPiece: (pieceId: string, direction: 'front' | 'back') => void;
+  pastePiece: (piece: PatternPiece, offset?: { x: number; y: number }) => string | null;
+  referenceImages: ReferenceImage[];
+  addReferenceImage: (image: Omit<ReferenceImage, 'id'>) => string;
+  updateReferenceImage: (id: string, partial: Partial<ReferenceImage>) => void;
+  removeReferenceImage: (id: string) => void;
 
   // Seam & Stitching
   setPendingSeamEdge: (edge: SeamEdge | null) => void;
   addSeam: (edgeA: SeamEdge, edgeB: SeamEdge, stitchType?: StitchType) => void;
+  addBoundarySeam: (boundaryA: BoundarySelection, boundaryB: BoundarySelection, stitchType?: StitchType) => number;
   removeSeam: (id: string) => void;
   updateSeamStitch: (seamId: string, stitchType: StitchType, threadColor?: string, strength?: number) => void;
   setDefaultStitchType: (type: StitchType) => void;
@@ -284,6 +298,7 @@ export const useCloStore = create<CloState>((set, get) => {
         stitchSettings: updatedState.stitchSettings ?? state.stitchSettings,
         colorZones: updatedState.colorZones ?? (p.colorZones || state.colorZones),
         decals: updatedState.decals ?? (p.decals || state.decals),
+        referenceImages: updatedState.referenceImages ?? state.referenceImages,
         mockupScene: updatedState.mockupScene ?? (p.mockupScene || state.mockupScene),
         canvasViewMode: updatedState.canvasViewMode ?? (p.canvasViewMode || state.canvasViewMode),
         updatedAt: now,
@@ -553,6 +568,14 @@ export const useCloStore = create<CloState>((set, get) => {
       const pieces = get().pieces.map((p) => p.id === id ? next : p);
       set({ pieces, simulationIteration: get().simulationIteration + 1, ...syncToActiveProject({ pieces }) });
     },
+    rotatePieceOrientation: (id, degrees) => {
+      const piece = get().pieces.find((panel) => panel.id === id);
+      if (!piece || piece.locked || !Number.isFinite(degrees)) return;
+      const rotated = normalizePatternPiece(rotatePatternOutline(piece, degrees));
+      get().pushHistory();
+      const pieces = get().pieces.map((panel) => panel.id === id ? rotated : panel);
+      set({ pieces, simulationIteration: get().simulationIteration + 1, ...syncToActiveProject({ pieces }) });
+    },
     scalePiece: (pieceId, factorX, factorY = factorX) => {
       get().scalePieces([pieceId], factorX, factorY);
     },
@@ -575,6 +598,15 @@ export const useCloStore = create<CloState>((set, get) => {
       get().pushHistory();
       const pieces = arrangePatternPieces(get().pieces);
       set({ pieces, patternLayoutRevision: get().patternLayoutRevision + 1, ...syncToActiveProject({ pieces }) });
+    },
+
+    adjustPatternSize: (options) => {
+      const state = get();
+      const { pieces, seams, count } = adjustPattern(state.pieces, state.seams, options);
+      state.pushHistory();
+      set({ pieces, seams, selectedVertexIndex: null, selectedSeamId: null, pendingSeamEdge: null, pendingFreeSewEdge: null,
+        simulationIteration: state.simulationIteration + 1, ...syncToActiveProject({ pieces, seams }) });
+      return count;
     },
 
     addVertexToEdge: (pieceId, edgeIndex, point, param) => {
@@ -620,10 +652,8 @@ export const useCloStore = create<CloState>((set, get) => {
           }
         }
 
-        const prevEdge = (vertexIndex - 1 + n) % n;
         return { ...p, points: newPts, edgeCurvatures: Object.keys(newCurvatures).length > 0 ? newCurvatures : undefined,
-          ...(p.cutting ? { cutting: { ...p.cutting, notches: p.cutting.notches.filter((notch) => notch.edgeIndex !== vertexIndex && notch.edgeIndex !== prevEdge)
-            .map((notch) => ({ ...notch, edgeIndex: notch.edgeIndex > vertexIndex ? notch.edgeIndex - 1 : notch.edgeIndex })) } } : {}) };
+          ...(p.cutting ? { cutting: deleteVertexCutting(p, vertexIndex) } : {}) };
       });
 
       const seams = deleteVertexSeams(get().seams, piece, vertexIndex);
@@ -704,6 +734,13 @@ export const useCloStore = create<CloState>((set, get) => {
         internalLines: piece.internalLines?.map((line) => ({ ...line, points: line.points.map((point) => ({ ...point, x: mirrorX ? -point.x : point.x })) })),
         ...(piece.cutting ? { cutting: { ...piece.cutting, grainlineAngle: mirrorX ? -piece.cutting.grainlineAngle : piece.cutting.grainlineAngle,
           notches: piece.cutting.notches.map((notch) => ({ ...notch })) } } : {}),
+        ...(piece.graphics ? { graphics: piece.graphics.map((g, i) => ({
+          ...g,
+          id: `g-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          x: mirrorX ? -g.x : g.x,
+          rotation: mirrorX ? -g.rotation : g.rotation,
+          ...(mirrorX ? { flipX: !g.flipX } : {}),
+        })) } : {}),
         points: piece.points.map((pt) => ({
           ...pt,
           id: `pt-${Math.random().toString(36).substr(2, 6)}`,
@@ -990,6 +1027,7 @@ export const useCloStore = create<CloState>((set, get) => {
         pieces: updated,
         ...syncToActiveProject({ pieces: updated }),
       });
+      return newGraphic.id;
     },
 
     updateGraphicLayer: (pieceId, graphicId, partial) => {
@@ -1024,65 +1062,149 @@ export const useCloStore = create<CloState>((set, get) => {
       });
     },
 
+    setPieceFillColor: (pieceId, fillColor) => {
+      if (fillColor !== null && !/^#[\da-f]{6}$/i.test(fillColor)) return;
+      const piece = get().pieces.find((p) => p.id === pieceId);
+      if (!piece || piece.locked) return;
+      get().pushHistory();
+      const updated = get().pieces.map((p) => {
+        if (p.id !== pieceId) return p;
+        if (fillColor === null) {
+          const rest = { ...p };
+          delete rest.fillColor;
+          return rest;
+        }
+        return { ...p, fillColor };
+      });
+      set({ pieces: updated, ...syncToActiveProject({ pieces: updated }) });
+    },
+
+    reorderPiece: (pieceId, direction) => {
+      const current = get().pieces;
+      const idx = current.findIndex((p) => p.id === pieceId);
+      if (idx === -1) return;
+      if ((direction === 'front' && idx === current.length - 1) || (direction === 'back' && idx === 0)) return;
+      get().pushHistory();
+      const copy = [...current];
+      const [item] = copy.splice(idx, 1);
+      if (direction === 'front') copy.push(item);
+      else copy.unshift(item);
+      set({ pieces: copy, ...syncToActiveProject({ pieces: copy }) });
+    },
+
+    pastePiece: (piece, offset = { x: 40, y: 40 }) => {
+      if (!piece || !piece.points || piece.points.length < 3) return null;
+      get().pushHistory();
+      const newId = `piece-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const clone: PatternPiece = {
+        ...JSON.parse(JSON.stringify(piece)),
+        id: newId,
+        locked: false,
+        visible: true,
+        position: { x: piece.position.x + offset.x, y: piece.position.y + offset.y },
+        points: piece.points.map((pt, i) => ({ ...pt, id: `pt-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}` })),
+        ...(piece.internalLines ? {
+          internalLines: piece.internalLines.map((line, i) => ({
+            ...line,
+            id: `line-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+            points: line.points.map((pt, j) => ({ ...pt, id: `lpt-${Date.now()}-${i}-${j}` })),
+          })),
+        } : {}),
+        ...(piece.graphics ? {
+          graphics: piece.graphics.map((g, i) => ({ ...g, id: `g-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}` })),
+        } : {}),
+      };
+      const updated = [...get().pieces, clone];
+      set({
+        pieces: updated,
+        selectedPieceId: newId,
+        simulationIteration: get().simulationIteration + 1,
+        ...syncToActiveProject({ pieces: updated }),
+      });
+      return newId;
+    },
+
+    addReferenceImage: (image) => {
+      get().pushHistory();
+      const id = `ref-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const next: ReferenceImage = { ...image, id };
+      const updated = [...get().referenceImages, next];
+      set({ referenceImages: updated, ...syncToActiveProject({ referenceImages: updated }) });
+      return id;
+    },
+
+    updateReferenceImage: (id, partial) => {
+      get().pushHistory();
+      const updated = get().referenceImages.map((img) => (img.id === id ? { ...img, ...partial } : img));
+      set({ referenceImages: updated, ...syncToActiveProject({ referenceImages: updated }) });
+    },
+
+    removeReferenceImage: (id) => {
+      get().pushHistory();
+      const updated = get().referenceImages.filter((img) => img.id !== id);
+      set({ referenceImages: updated, ...syncToActiveProject({ referenceImages: updated }) });
+    },
+
     // ==========================================
     // Seams & Stitching
     // ==========================================
     setPendingSeamEdge: (edge) => set({ pendingSeamEdge: edge }),
 
     addSeam: (edgeA, edgeB, stitchType) => {
-      const byId = new Map(get().pieces.map((p) => [p.id, p]));
-      if (![edgeA, edgeB].every((edge) => byId.has(edge.pieceId) && getSeamSegment(byId.get(edge.pieceId)!, edge))) return;
+      const state = get();
+      const byId = new Map(state.pieces.map((p) => [p.id, p]));
+      for (const edge of [edgeA, edgeB]) {
+        const piece = byId.get(edge.pieceId), segment = piece && getSeamSegment(piece, edge);
+        if (!piece || !segment) throw new Error('Choose valid boundaries from this design.');
+        if (piece.locked) throw new Error(`${piece.name} is locked. Unlock it before sewing.`);
+        const start = edge.paramStart ?? 0, end = edge.paramEnd ?? 1;
+        if (![start, end].every((param) => Number.isFinite(param) && param >= 0 && param <= 1)) {
+          throw new Error('Boundary positions must be between 0% and 100%.');
+        }
+        const length = edge.internalLineId
+          ? Math.hypot(segment[1].x - segment[0].x, segment[1].y - segment[0].y) * Math.abs(end - start)
+          : getPatternEdgeLength(piece, edge.edgeIndex, start, end);
+        if (!Number.isFinite(length) || length <= 1e-9) throw new Error('Choose a boundary with a nonzero length.');
+      }
       // Don't sew an edge to itself
       if (edgeA.pieceId === edgeB.pieceId && edgeA.edgeIndex === edgeB.edgeIndex && edgeA.internalLineId === edgeB.internalLineId) {
         return set({ pendingSeamEdge: null });
       }
 
-      get().pushHistory();
-      const state = get();
       const chosenStitch = stitchType || state.stitchSettings.defaultType || 'single-needle';
       const preset = STITCH_PRESETS.find((sp) => sp.id === chosenStitch);
-
-      const sameEdge = (a: SeamEdge, b: SeamEdge) => a.pieceId === b.pieceId && a.edgeIndex === b.edgeIndex
-        && a.internalLineId === b.internalLineId && (a.paramStart ?? 0) === (b.paramStart ?? 0) && (a.paramEnd ?? 1) === (b.paramEnd ?? 1);
-      const existingIndex = state.seams.findIndex((s) => (sameEdge(s.edgeA, edgeA) && sameEdge(s.edgeB, edgeB))
-        || (sameEdge(s.edgeA, edgeB) && sameEdge(s.edgeB, edgeA)));
-
-      // If exact seam already exists, update its stitch parameters without breaking
-      if (existingIndex !== -1) {
-        const updatedSeams = [...state.seams];
-        updatedSeams[existingIndex] = {
-          ...updatedSeams[existingIndex],
-          stitchType: chosenStitch,
-          strength: preset?.defaultStrength ?? 1.0,
-          threadColor: state.stitchSettings.defaultColor,
-          seamAllowanceMm: preset?.seamAllowanceMm ?? 12,
-        };
-        set({
-          seams: updatedSeams,
-          pendingSeamEdge: null,
-          simulationIteration: state.simulationIteration + 1,
-          ...syncToActiveProject({ seams: updatedSeams }),
-        });
-        return;
-      }
-
-      const newSeam: SeamConnection = {
-        id: `seam-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-        edgeA,
-        edgeB,
+      const settings = {
         strength: preset?.defaultStrength ?? 1.0,
         stitchType: chosenStitch,
         threadColor: state.stitchSettings.defaultColor,
         seamAllowanceMm: preset?.seamAllowanceMm ?? 12,
       };
-
-      const updatedSeams = [...state.seams, newSeam];
+      const newSeam: SeamConnection = { id: `seam-${crypto.randomUUID()}`, edgeA, edgeB, ...settings };
+      const key = getSeamKey(newSeam);
+      const existing = state.seams.find((seam) => getSeamKey(seam) === key);
+      const updatedSeams = upsertSeamBatch(state.seams, [existing ? { ...existing, ...settings } : newSeam]);
+      get().pushHistory();
       set({
         seams: updatedSeams,
         pendingSeamEdge: null,
         simulationIteration: state.simulationIteration + 1,
         ...syncToActiveProject({ seams: updatedSeams }),
       });
+    },
+
+    addBoundarySeam: (boundaryA, boundaryB, stitchType) => {
+      const state = get();
+      const chosenStitch = stitchType || state.stitchSettings.defaultType || 'single-needle';
+      const preset = STITCH_PRESETS.find((item) => item.id === chosenStitch);
+      const boundary = buildBoundarySeams(state.pieces, boundaryA, boundaryB, `boundary-${crypto.randomUUID()}`, {
+        stitchType: chosenStitch, strength: preset?.defaultStrength ?? 1,
+        threadColor: state.stitchSettings.defaultColor, seamAllowanceMm: preset?.seamAllowanceMm ?? 12,
+      });
+      const updatedSeams = upsertSeamBatch(state.seams, boundary.seams);
+      get().pushHistory();
+      set({ seams: updatedSeams, pendingSeamEdge: null, pendingFreeSewEdge: null,
+        simulationIteration: state.simulationIteration + 1, ...syncToActiveProject({ seams: updatedSeams }) });
+      return boundary.seams.length;
     },
 
     removeSeam: (id) => {
@@ -1143,7 +1265,7 @@ export const useCloStore = create<CloState>((set, get) => {
       get().pushHistory();
       const updatedSeams = get().seams.map((s) => {
         if (s.id !== id) return s;
-        return { ...s, reversed: !s.reversed };
+        return { ...s, pairing: s.pairing || 'automatic' as const, reversed: s.pairing ? !s.reversed : true };
       });
       set({
         seams: updatedSeams,

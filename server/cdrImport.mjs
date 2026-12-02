@@ -200,23 +200,28 @@ function curveCommands(buffer, offset) {
   if (count < 2 || count > 512) fail('An outline has an unsupported number of points.');
   requireBytes(buffer, offset + 4, count * 9);
   const flags = buffer.subarray(offset + 4 + count * 8, offset + 4 + count * 9);
-  const commands = [];
+  const subpaths = [];
+  let commands = [];
   const controls = [];
-  let started = false;
   let closed = false;
   let segments = 0;
+  const finish = () => {
+    if (controls.length) fail('An outline contains incomplete Bézier controls.');
+    if (commands.length) subpaths.push({ commands, closed: closed && segments >= 2 });
+  };
   for (let i = 0; i < count; i += 1) {
     const point = [buffer.readInt32LE(offset + 4 + i * 8), buffer.readInt32LE(offset + 8 + i * 8)];
     const kind = flags[i] & 192;
     if (kind === 0) {
-      if (started) fail('Compound curve outlines are not supported. Export them as separate SVG paths.');
-      commands.push(['M', point]);
-      started = true;
+      finish();
+      commands = [['M', point]];
+      closed = false;
+      segments = 0;
     } else if (kind === 192) {
-      if (!started || closed || controls.length >= 2) fail('An outline contains invalid Bézier controls.');
+      if (!commands.length || closed || controls.length >= 2) fail('An outline contains invalid Bézier controls.');
       controls.push(point);
     } else {
-      if (!started || closed) fail('An outline contains an invalid segment.');
+      if (!commands.length || closed) fail('An outline contains an invalid segment.');
       if (kind === 128) {
         if (controls.length !== 2) fail('An outline contains incomplete Bézier controls.');
         commands.push(['C', ...controls, point]);
@@ -232,8 +237,8 @@ function curveCommands(buffer, offset) {
       }
     }
   }
-  if (controls.length) fail('An outline contains incomplete Bézier controls.');
-  return { commands, count, closed: closed && segments >= 2 };
+  finish();
+  return { subpaths, count };
 }
 
 function rectangleCommands(buffer, offset) {
@@ -243,7 +248,7 @@ function rectangleCommands(buffer, offset) {
   const radii = [40, 64, 88, 112].map((relative) => finite(buffer.readDoubleLE(offset + relative)));
   if (radii.some((radius) => radius !== 0)) return null;
   if (!x || !y) return null;
-  return { commands: [['M', [0, 0]], ['L', [0, y]], ['L', [x, y]], ['L', [x, 0]], ['Z']], count: 4, closed: true };
+  return { subpaths: [{ commands: [['M', [0, 0]], ['L', [0, y]], ['L', [x, y]], ['L', [x, 0]], ['Z']], closed: true }], count: 4 };
 }
 
 function metadataNumber(xml, name, limit) {
@@ -300,6 +305,60 @@ function pathBounds(commands) {
   return bounds;
 }
 
+function contourPolyline(path) {
+  const polyline = [];
+  for (const [command, ...points] of path) {
+    if (command === 'Z') continue;
+    if (command === 'C') {
+      const start = polyline.at(-1);
+      for (let i = 1; i < 24; i += 1) {
+        const t = i / 24, u = 1 - t;
+        polyline.push([0, 1].map((axis) => u ** 3 * start[axis] + 3 * u ** 2 * t * points[0][axis]
+          + 3 * u * t ** 2 * points[1][axis] + t ** 3 * points[2][axis]));
+      }
+    }
+    polyline.push(points.at(-1));
+  }
+  return polyline;
+}
+
+function containsContour(outer, inner) {
+  const polygon = outer.polyline ??= contourPolyline(outer.path);
+  const points = inner.polyline ??= contourPolyline(inner.path);
+  const cross = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  return points.every((point, i) => {
+    const next = points[(i + 1) % points.length];
+    let inside = false;
+    for (let j = 0; j < polygon.length; j += 1) {
+      const a = polygon[j], b = polygon[(j + 1) % polygon.length];
+      if ((a[1] > point[1]) !== (b[1] > point[1])
+        && point[0] < a[0] + (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1])) inside = !inside;
+      if (cross(a, b, point) * cross(a, b, next) < 0 && cross(point, next, a) * cross(point, next, b) < 0) return false;
+    }
+    return inside;
+  });
+}
+
+function outerContours(contours) {
+  return contours.filter((inner) => {
+    const [left, top, right, bottom] = inner.bounds;
+    let depth = 0;
+    for (const outer of contours) {
+      const [x0, y0, x1, y1] = outer.bounds;
+      if (x0 < left && y0 < top && x1 > right && y1 > bottom && containsContour(outer, inner)) depth += 1;
+    }
+    return depth % 2 === 0;
+  });
+}
+
+function* pageObjects(node) {
+  for (const child of node.children ?? []) {
+    if (RESOURCE_GROUPS.has(child.tag)) continue;
+    if (child.tag === 'obj ') yield child;
+    else yield* pageObjects(child);
+  }
+}
+
 // Only selected vector streams are inflated; bitmap and embedded data are never read.
 export function convertCdrToSvg(input) {
   const read = readArchive(input);
@@ -339,9 +398,11 @@ export function convertCdrToSvg(input) {
   });
   if (pageNodes.length !== pages) fail('The document page count does not match its metadata.');
   const warnings = ['Imports closed vector outlines in their original millimeter scale. Review the selected pieces before saving.',
-    'Bitmap prints, embedded images, text and layer names are not imported. PowerClip rendering is unsupported; clipping resources are excluded. Export clipped designs as expanded SVG outlines.',
+    'Bitmap prints, embedded images, text and layer names are excluded. PowerClip frames are imported as outlines and their contents are skipped.',
     'Cut lines, seam lines, graded sizes, grain direction and sewing connections need to be identified manually.'];
   let outlines = 0;
+  let closedSubpaths = 0;
+  let holes = 0;
   let pointCount = 0;
   let openCurves = 0;
   let unsupported = 0;
@@ -349,8 +410,7 @@ export function convertCdrToSvg(input) {
   const pageGroups = [];
   for (const [pageIndex, page] of pageNodes.entries()) {
     const paths = [];
-    for (const object of descendants(page)) {
-      if (object.tag !== 'obj ') continue;
+    for (const object of pageObjects(page)) {
       const records = new Map([...descendants(object, OBJECT_BOUNDARIES)].filter((node) => node.data).map((node) => [node.tag, node.data]));
       if (!records.has('loda')) continue;
       const loda = resolve(records.get('loda'));
@@ -363,10 +423,13 @@ export function convertCdrToSvg(input) {
       if (index < 0) fail('An outline is missing its coordinate data.');
       const shape = table.type === 3 ? curveCommands(loda, table.offsets[index]) : rectangleCommands(loda, table.offsets[index]);
       if (!shape) { unsupported += 1; continue; }
-      if (!shape.closed) { openCurves += 1; continue; }
+      const closed = shape.subpaths.filter((path) => path.closed);
+      openCurves += shape.subpaths.length - closed.length;
+      if (!closed.length) continue;
       const transforms = objectTransforms(resolve(records.get('trfd')));
       pointCount += shape.count;
-      if (++outlines > MAX_SHAPES || pointCount > MAX_POINTS) fail('The outline count exceeds supported limits.');
+      closedSubpaths += closed.length;
+      if (closedSubpaths > MAX_SHAPES || pointCount > MAX_POINTS) fail('The outline count exceeds supported limits.');
       const transformPoint = ([initialX, initialY]) => {
         let x = initialX;
         let y = initialY;
@@ -375,22 +438,34 @@ export function convertCdrToSvg(input) {
         }
         return [x / 10000 + widthMm / 2, heightMm / 2 - y / 10000 + pageIndex * (heightMm + 10)];
       };
-      const transformed = shape.commands.map(([command, ...points]) => [command, ...points.map(transformPoint)]);
+      const transformed = shape.subpaths.map(({ commands, closed }) => {
+        const path = commands.map(([command, ...points]) => [command, ...points.map(transformPoint)]);
+        return { path, closed, bounds: pathBounds(path) };
+      });
+      const bounds = transformed.reduce((union, { bounds }) => union.map((value, axis) =>
+        axis < 2 ? Math.min(value, bounds[axis]) : Math.max(value, bounds[axis])), [Infinity, Infinity, -Infinity, -Infinity]);
       const box = resolve(records.get('bbox'));
       requireBytes(box, 0, 16);
       const expected = [box.readInt32LE(0) / 10000 + widthMm / 2,
         heightMm / 2 - box.readInt32LE(4) / 10000 + pageIndex * (heightMm + 10),
         box.readInt32LE(8) / 10000 + widthMm / 2,
         heightMm / 2 - box.readInt32LE(12) / 10000 + pageIndex * (heightMm + 10)];
-      if (pathBounds(transformed).some((value, axis) => Math.abs(value - expected[axis]) > 0.05)) {
+      if (bounds.some((value, axis) => Math.abs(value - expected[axis]) > 0.05)) {
         fail('An outline transform does not match its native dimensions. Export this document as SVG.');
       }
-      const path = transformed.map(([command, ...points]) => `${command}${points.map((point) => point.map(number).join(' ')).join(' ')}`).join(' ');
-      paths.push(`<path id="page-${pageIndex + 1}-outline-${paths.length + 1}" d="${path}"/>`);
+      const contours = transformed.filter((contour) => contour.closed);
+      const outer = outerContours(contours);
+      holes += contours.length - outer.length;
+      for (const { path } of outer) {
+        const data = path.map(([command, ...points]) => `${command}${points.map((point) => point.map(number).join(' ')).join(' ')}`).join(' ');
+        paths.push(`<path id="page-${pageIndex + 1}-outline-${paths.length + 1}" d="${data}"/>`);
+        outlines += 1;
+      }
     }
     pageGroups.push(`<g id="page-${pageIndex + 1}">${paths.join('')}</g>`);
   }
   if (!outlines) fail('No supported closed vector outlines were found. Export the pattern pieces as SVG.');
+  if (holes) warnings.push(`${holes} nested compound subpaths were treated as holes and excluded. Panels retain their outer outlines.`);
   if (openCurves) warnings.push(`${openCurves} open curves were excluded. Keep grainlines and construction guides separately.`);
   if (unsupported) warnings.push(`${unsupported} rounded or empty rectangle outlines were excluded. Export these shapes as curves or SVG.`);
   if (unsupportedShapes) warnings.push(`${unsupportedShapes} objects with unsupported vector geometry were excluded. Export these shapes as curves or SVG.`);

@@ -20,7 +20,9 @@ export function splitPatternEdge(piece: PatternPiece, edgeIndex: number, point: 
   const points = [...piece.points];
   points.splice(edgeIndex + 1, 0, inserted);
   return { ...piece, points, edgeCurvatures: curves,
-    ...(piece.cutting ? { cutting: { ...piece.cutting, notches: piece.cutting.notches.map((notch) => {
+    ...(piece.cutting ? { cutting: { ...piece.cutting,
+      ...(piece.cutting.foldEdges ? { foldEdges: piece.cutting.foldEdges.flatMap((edge) => edge === edgeIndex ? [edge, edge + 1] : [edge > edgeIndex ? edge + 1 : edge]) } : {}),
+      notches: piece.cutting.notches.map((notch) => {
       if (notch.edgeIndex !== edgeIndex) return { ...notch, edgeIndex: notch.edgeIndex > edgeIndex ? notch.edgeIndex + 1 : notch.edgeIndex };
       const second = notch.param >= t;
       return { ...notch, edgeIndex: edgeIndex + Number(second), param: (notch.param - (second ? t : 0)) / (second ? 1 - t : t) };
@@ -59,4 +61,17 @@ export function deleteVertexSeams(seams: SeamConnection[], piece: PatternPiece, 
   const remap = (edge: SeamEdge) => edge.pieceId === piece.id && !edge.internalLineId && edge.edgeIndex > index ? { ...edge, edgeIndex: edge.edgeIndex - 1 } : edge;
   return seams.filter((seam) => !touches(seam.edgeA) && !touches(seam.edgeB))
     .map((seam) => ({ ...seam, edgeA: remap(seam.edgeA), edgeB: remap(seam.edgeB) }));
+}
+
+export function deleteVertexCutting(piece: PatternPiece, index: number): PatternPiece['cutting'] {
+  if (!piece.cutting) return;
+  const previous = (index - 1 + piece.points.length) % piece.points.length;
+  const fold = new Set(piece.cutting.foldEdges);
+  const remap = (edge: number) => edge > index ? edge - 1 : edge;
+  return { ...piece.cutting,
+    ...(piece.cutting.foldEdges ? { foldEdges: piece.cutting.foldEdges
+      .filter((edge) => edge !== index && (edge !== previous || fold.has(index)))
+      .map(remap) } : {}),
+    notches: piece.cutting.notches.filter((notch) => notch.edgeIndex !== index && notch.edgeIndex !== previous)
+      .map((notch) => ({ ...notch, edgeIndex: remap(notch.edgeIndex) })) };
 }

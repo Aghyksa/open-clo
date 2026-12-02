@@ -62,11 +62,26 @@ async function convertPattern(source) {
   try {
     return await new Promise((resolve, reject) => {
       timer = setTimeout(() => reject(new HttpError(422, 'Pattern conversion took too long. Export fewer plain outlines as SVG.')), 10000);
-      worker.once('message', (message) => message.error ? reject(new HttpError(422, message.error)) : resolve(message.result));
+      worker.on('message', (message) => {
+        if (message?.type === 'cdr-error') {
+          return reject(new HttpError(422, typeof message.error === 'string' ? message.error : 'Unable to read this CorelDRAW file.'));
+        }
+        if (message?.type !== 'cdr-result') return;
+        const result = message.result;
+        if (!result || typeof result.svg !== 'string' || !result.svg || !Array.isArray(result.warnings)
+          || result.warnings.some((warning) => typeof warning !== 'string')
+          || !Number.isInteger(result.pages) || result.pages < 1 || !Number.isInteger(result.outlines) || result.outlines < 1
+          || !Number.isInteger(result.pointCount) || result.pointCount < 1
+          || !Number.isFinite(result.pageWidthMm) || result.pageWidthMm <= 0
+          || !Number.isFinite(result.pageHeightMm) || result.pageHeightMm <= 0) {
+          return reject(new HttpError(422, 'Pattern conversion returned invalid outlines. Export plain outlines as SVG.'));
+        }
+        resolve(result);
+      });
       worker.once('error', () => reject(new HttpError(422, 'Pattern conversion exceeded its limits. Export fewer plain outlines as SVG.')));
       worker.once('exit', () => reject(new HttpError(422, 'Pattern conversion stopped. Export plain outlines as SVG.')));
       const transferred = Uint8Array.from(source);
-      worker.postMessage(transferred.buffer, [transferred.buffer]);
+      worker.postMessage({ type: 'cdr-convert', source: transferred.buffer }, [transferred.buffer]);
     });
   } finally { clearTimeout(timer); await worker.terminate(); }
 }

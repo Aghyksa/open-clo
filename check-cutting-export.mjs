@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'vite';
+import { readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { convertCdrToSvg } from './server/cdrImport.mjs';
+import { createCheckServer } from './check-vite.mjs';
 
-const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'silent' });
+const server = await createCheckServer('silent');
 try {
   const { exportPatternsToSvg } = await server.ssrLoadModule('/src/utils/patternPresets.ts');
   const piece = {
@@ -49,8 +53,20 @@ try {
   const curved = { ...piece, edgeCurvatures: { 0: { cpx: 0, cpy: -30 } },
     cutting: { ...piece.cutting, notches: [{ edgeIndex: 0, param: .5, count: 1 }] } };
   const curveGeometry = getPieceCuttingGeometry(curved);
-  assert.equal(curveGeometry.cutOutline, undefined, 'curved offsets are never replaced with a false straight cutting line');
-  assert.match(curveGeometry.allowanceMessage, /recorded only.*not added/i);
+  assert.ok(curveGeometry.cutOutline?.length > 4, 'curved panels receive a sampled cutting outline');
+  assert.match(curveGeometry.allowanceMessage, /10 mm allowance added/i);
+  const distanceToOutline = (point, outline) => Math.min(...outline.map((a,i) => {
+    const b=outline[(i+1)%outline.length],dx=b.x-a.x,dy=b.y-a.y;
+    const t=Math.max(0,Math.min(1,((point.x-a.x)*dx+(point.y-a.y)*dy)/(dx*dx+dy*dy)));
+    return Math.hypot(point.x-a.x-t*dx,point.y-a.y-t*dy);
+  }));
+  let maximumOffsetError=0;
+  for(let i=1;i<100;i++) {
+    const t=i/100,dy=-60+120*t,speed=Math.hypot(120,dy);
+    const offset={x:-60+120*t+6*dy/speed,y:-90-60*t*(1-t)-6*120/speed};
+    maximumOffsetError=Math.max(maximumOffsetError,distanceToOutline(offset,curveGeometry.cutOutline));
+  }
+  assert.ok(maximumOffsetError < .06, 'curved 10 mm offset stays within 0.1 mm of its analytic normal');
   assert.deepEqual(curveGeometry.notches[0], { start: { x: 0, y: -105 }, end: { x: 0, y: -106.8 } },
     'notch follows the real quadratic neckline instead of its chord');
   assert.match(exportPatternsToSvg([curved]), /Q 0 -120 60 -90/, 'sewing outline retains exact quadratic geometry');
@@ -59,7 +75,14 @@ try {
   assert.ok(fold.labels.some((label) => label.includes('on fold')));
   const concave = { ...piece, points: [{ id: 'a', x: 0, y: 0 }, { id: 'b', x: 60, y: 0 },
     { id: 'c', x: 20, y: 20 }, { id: 'd', x: 60, y: 60 }, { id: 'e', x: 0, y: 60 }] };
-  assert.equal(getPieceCuttingGeometry(concave).cutOutline, undefined, 'concave cutting offsets are explicitly unsupported');
+  const concaveOutline=getPieceCuttingGeometry(concave).cutOutline;
+  assert.ok(concaveOutline?.length >= 5, 'concave armhole-like boundaries receive an outward allowance');
+  assert.ok(concaveOutline.every((p)=>Number.isFinite(p.x)&&Number.isFinite(p.y)));
+  assert.ok(Math.abs(Math.min(...concaveOutline.map((p)=>p.x))+6)<1e-8);
+  assert.ok(Math.abs(Math.max(...concaveOutline.map((p)=>p.y))-66)<1e-8);
+  const reverseConcave=getPieceCuttingGeometry({...concave,points:[...concave.points].reverse()}).cutOutline;
+  const coordinates=(outline)=>outline.map((p)=>[p.x.toFixed(4),p.y.toFixed(4)].join(',')).sort();
+  assert.deepEqual(coordinates(reverseConcave),coordinates(concaveOutline),'complex allowance is independent of winding');
   const reverse = getPieceCuttingGeometry({ ...piece, points: [...piece.points].reverse() });
   assert.deepEqual(reverse.cutOutline, [{ x: -66, y: 96 }, { x: 66, y: 96 },
     { x: 66, y: -96 }, { x: -66, y: -96 }], 'allowance remains outward for either winding');
@@ -69,6 +92,10 @@ try {
     'self-crossing polygons cannot masquerade as safe convex cutting outlines');
   const repeated = { ...piece, points: [piece.points[0], piece.points[0], ...piece.points.slice(1)] };
   assert.equal(getPieceCuttingGeometry(repeated).cutOutline, undefined, 'zero-length edges do not generate invalid offsets');
+  const unequalCrossing={...piece,points:[[0,0],[60,60],[0,60],[90,0]].map(([x,y],i)=>({id:`cross-${i}`,x,y}))};
+  assert.equal(getPieceCuttingGeometry(unequalCrossing).cutOutline,undefined,'self-crossing outlines are rejected even when their signed area is nonzero');
+  const retracing={...piece,points:[[0,0],[600,0],[600,60],[0,60]].map(([x,y],i)=>({id:`turn-${i}`,x,y})),edgeCurvatures:{0:{cpx:750,cpy:0}}};
+  assert.equal(getPieceCuttingGeometry(retracing).cutOutline,undefined,'a curve that folds back over itself cannot lose its spike during allowance generation');
   const double = getPieceCuttingGeometry({ ...piece, cutting: { ...piece.cutting,
     notches: [{ edgeIndex: 1, param: .5, count: 2 }] } });
   assert.equal(double.notches.length, 2);
@@ -81,6 +108,10 @@ try {
   const snapshot = JSON.stringify(curved);
   exportPatternsToSvg([curved]);
   assert.equal(JSON.stringify(curved), snapshot, 'export leaves the editable design untouched');
+  const {parsePatternSvg}=await server.ssrLoadModule('/src/utils/patternImport.ts');
+  const reimport=parsePatternSvg(exportPatternsToSvg([piece]));
+  assert.equal(reimport.candidates.length,1,'generated allowance and registration lines do not turn into duplicate panels on reimport');
+  assert.equal(reimport.candidates[0].widthCm,30,'reimport keeps the rotated original sewing dimensions, without adding allowance twice');
   const placementModule = await server.ssrLoadModule('/src/utils/panelPlacement.ts').catch(() => ({}));
   assert.equal(typeof placementModule.getPanelPlacement, 'function', 'explicit roles have a shared 3D placement contract');
   const avatar = { gender: 'female', height: 165, chestCircumference: 92,
@@ -134,6 +165,52 @@ try {
   }
   assert.ok(Math.abs(expandedFrontTop - ranges[0].maxY) < 1e-6,
     'adding another imported panel does not pull explicit front/back panels away from the neck');
+
+  // Clipped artwork, base fill, pink allowance, and centered "NAME / n x" label
+  const sampleImg = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const artworkPiece = {
+    ...curved,
+    name: 'BADAN DEPAN ATAS',
+    fillColor: '#B1472A',
+    graphics: [{
+      id: 'g-leaf', name: 'Leaf Motif', type: 'image', content: sampleImg,
+      x: 10, y: -15, width: 90, height: 90, scale: 1.2, rotation: 0.3, color: '#ffffff', opacity: 0.95,
+    }],
+  };
+  const artSvg = exportPatternsToSvg([artworkPiece]);
+  assert.match(artSvg, /data-base-fill="true"[^>]*fill="#B1472A"/, 'export includes piece base fill');
+  assert.match(artSvg, /<clipPath id="clip-piece-0"><path d="[^"]*Q 0 -120 60 -90[^"]*" \/><\/clipPath>/, 'clipPath honors curved piece outline');
+  assert.match(artSvg, /clip-path="url\(#clip-piece-0\)"/, 'artwork group is clipped to piece outline');
+  assert.match(artSvg, /<image href="data:image\/png;base64,/, 'clipped artwork embeds image element');
+  assert.match(artSvg, /data-cut-outline="allowance-added"[^>]*stroke="#ec4899"/, 'seam allowance outline is pink');
+  assert.match(artSvg, /data-piece-label="true"[^>]*>BADAN DEPAN ATAS<\/text>/, 'centered piece name label is exported');
+  assert.match(artSvg, /data-cut-quantity="2"[^>]*>2 x<\/text>/, 'centered cut quantity label is exported');
+  const artReimport = parsePatternSvg(artSvg);
+  assert.equal(artReimport.candidates.length, 1, 'base fill and clipped artwork do not duplicate panels on reimport');
+
+  const {candidatesToPatternPieces}=await server.ssrLoadModule('/src/utils/patternImport.ts');
+  for(const path of process.argv.slice(2)) {
+    const source=await readFile(path), vectors=/\.cdr$/i.test(path)?convertCdrToSvg(source).svg:source.toString('utf8');
+    const imported=parsePatternSvg(vectors);
+    assert.equal(imported.hasPhysicalScale,true,'real patterns retain their original physical units');
+    const panels=candidatesToPatternPieces(imported.candidates);
+    const before=JSON.stringify(panels),start=performance.now();
+    const cutting=panels.map((panel)=>getPieceCuttingGeometry({...panel,cutting:{quantity:1,onFold:false,grainlineAngle:0,seamAllowanceMm:10,notches:[]}}));
+    const elapsedMs=performance.now()-start;
+    assert.ok(cutting.some((geometry)=>geometry.cutOutline),'real patterns can generate a cutting outline');
+    for(const geometry of cutting) {
+      if(!geometry.cutOutline){assert.match(geometry.allowanceMessage,/recorded only/);continue;}
+      assert.ok(geometry.cutOutline.length<=8192&&geometry.cutOutline.every((point)=>Number.isFinite(point.x)&&Number.isFinite(point.y)));
+    }
+    assert.equal(JSON.stringify(panels),before,'generating allowance never changes imported sewing dimensions');
+    const reimported=parsePatternSvg(exportPatternsToSvg(panels.map((panel)=>({...panel,cutting:{quantity:1,onFold:false,grainlineAngle:0,seamAllowanceMm:10,notches:[]}}))));
+    assert.equal(reimported.candidates.length,panels.length,'a real-pattern SVG round trip does not duplicate cut outlines');
+    for(let i=0;i<panels.length;i++) {
+      assert.ok(Math.abs(reimported.candidates[i].widthCm-imported.candidates[i].widthCm)<.0001);
+      assert.ok(Math.abs(reimported.candidates[i].heightCm-imported.candidates[i].heightCm)<.0001);
+    }
+    console.log(JSON.stringify({source:basename(path),panels:panels.length,allowances:cutting.filter((geometry)=>geometry.cutOutline).length,elapsedMs:+elapsedMs.toFixed(1),roundTrip:'full scale; no duplicate panels'}));
+  }
   console.log('Cutting metadata and true-scale SVG checks passed');
 } finally {
   await server.close();

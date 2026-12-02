@@ -581,7 +581,10 @@ export function buildGarmentMesh(
     const listB = edgeSamplesFor(pb, seam.edgeB.edgeIndex, seam.edgeB.paramStart, seam.edgeB.paramEnd, seam.edgeB.internalLineId);
     if (listA.length === 0 || listB.length === 0) continue;
 
-    const flip = pairCost(listA, listB, positions, true) < pairCost(listA, listB, positions, false);
+    const backwardA = (seam.edgeA.paramStart ?? 0) > (seam.edgeA.paramEnd ?? 1);
+    const backwardB = (seam.edgeB.paramStart ?? 0) > (seam.edgeB.paramEnd ?? 1);
+    const flip = seam.pairing === 'directed' ? backwardA !== (backwardB !== Boolean(seam.reversed))
+      : (pairCost(listA, listB, positions, true) < pairCost(listA, listB, positions, false)) !== (seam.pairing === 'automatic' && Boolean(seam.reversed));
     // Stitch at the density of the finer edge so a long edge eased into a short one stays closed.
     const n = Math.max(2, listA.length, listB.length);
     const strength = THREE.MathUtils.clamp(Number.isFinite(seam.strength) ? seam.strength : 1, 0.1, 1);

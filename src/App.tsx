@@ -19,8 +19,9 @@ import { downloadFile } from './utils/download';
 import { Scissors, Compass, PanelRight, X, HelpCircle } from 'lucide-react';
 
 export const App: React.FC = () => {
-  const { layout, canvasViewMode, activeTool, setActiveTool, undo, redo, activeTemplateId, decals } =
+  const { layout, canvasViewMode, activeTool, setActiveTool, undo, redo, activeTemplateId, decals, pieces } =
     useCloStore();
+  const artworkCount = decals.length + pieces.reduce((count, piece) => count + (piece.graphics?.filter((graphic) => graphic.type === 'image').length ?? 0), 0);
 
   const [splitRatio, setSplitRatio] = useState(0.5);
   const { status: accountStatus, page, initialize, returnToWorkspace, user, needsReauthentication, reauthenticate, busy: accountBusy, error: workspaceError } = useWorkspaceStore();
@@ -218,7 +219,7 @@ export const App: React.FC = () => {
           </span>
           <span className="text-slate-600">|</span>
           <span>
-            Artwork: <strong className="text-slate-200">{decals.length}</strong>
+            Artwork: <strong className="text-slate-200">{artworkCount}</strong>
           </span>
         </div>
 

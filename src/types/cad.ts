@@ -37,19 +37,35 @@ export interface SeamConnection {
   threadColor?: string;
   seamAllowanceMm?: number;
   reversed?: boolean; // Direction reversed (shown via notch direction)
+  pairing?: 'directed' | 'automatic';
 }
 
 export interface GraphicLayer {
   id: string;
   name: string;
-  type: 'text' | 'logo' | 'shape';
-  content: string; // text or label or svg
+  type: 'text' | 'logo' | 'shape' | 'image';
+  content: string; // text or label or svg or image data URL
   x: number; // relative to piece center
   y: number;
   scale: number;
   rotation: number; // in radians
   color: string;
   fontSize?: number;
+  width?: number;
+  height?: number;
+  flipX?: boolean;
+  opacity: number;
+}
+
+export interface ReferenceImage {
+  id: string;
+  name: string;
+  content: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  locked: boolean;
   opacity: number;
 }
 
@@ -63,6 +79,7 @@ export type PanelRole = 'front' | 'back' | 'leftSleeve' | 'rightSleeve' | 'hood'
 export interface CuttingDetails {
   quantity: number;
   onFold: boolean;
+  foldEdges?: number[];
   grainlineAngle: number; // Degrees clockwise from vertical in the panel's coordinates.
   seamAllowanceMm: number;
   notches: { edgeIndex: number; param: number; count: 1 | 2 }[];
@@ -76,6 +93,7 @@ export interface PatternPiece {
   position: { x: number; y: number };
   rotation: number; // In radians
   color?: string;
+  fillColor?: string;
   locked?: boolean;
   visible?: boolean;
   role?: PanelRole;
@@ -176,6 +194,7 @@ export interface CloProject {
   stitchSettings: StitchSettings;
   colorZones?: Record<string, string>;
   decals?: GraphicDecal[];
+  referenceImages?: ReferenceImage[];
   mockupScene?: MockupSceneMode;
   canvasViewMode?: CanvasViewMode;
 }

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createServer } from 'vite';
+import { createCheckServer } from './check-vite.mjs';
 
-const server = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
+const server = await createCheckServer('silent');
 const close = (value, expected, tolerance = 1e-7) => assert.ok(Math.abs(value - expected) <= tolerance, `${value} should equal ${expected}`);
 try {
   const importer = await server.ssrLoadModule('/src/utils/patternImport.ts');
@@ -31,6 +31,9 @@ try {
   assert.equal(metric.candidates.length, 1); assert.equal(metric.candidates[0].name, 'Front bodice');
   close(metric.candidates[0].widthCm, 50); close(metric.candidates[0].heightCm, 120);
   close(metric.candidates[0].points[0].x, -150); close(metric.candidates[0].points[0].y, -360);
+  close(metric.candidates[0].sourcePosition.x, 162); close(metric.candidates[0].sourcePosition.y, 378);
+  close((metric.candidates[0].points[0].x + metric.candidates[0].sourcePosition.x) / .6, 20);
+  close((metric.candidates[0].points[0].y + metric.candidates[0].sourcePosition.y) / .6, 30);
   const coordinateUnits = parsePatternSvg('<svg width="200mm" height="300mm"><rect width="100mm" height="200mm" rx="2mm"/></svg>');
   close(coordinateUnits.candidates[0].widthCm, 10); close(coordinateUnits.candidates[0].heightCm, 20);
   const invalidRadius = parsePatternSvg('<svg><rect width="100" height="200" rx="nope"/></svg>');
@@ -52,6 +55,7 @@ try {
   assert.equal(unknown.hasPhysicalScale, false); assert.equal(unknown.widthMm, undefined);
   const calibrated = parsePatternSvg('<svg width="1000" height="1500" viewBox="0 0 1000 1500"><polygon points="0,0 500,0 500,1200 0,1200"/></svg>', 1000);
   assert.equal(calibrated.hasPhysicalScale, true); close(calibrated.candidates[0].widthCm, 50); close(calibrated.candidates[0].heightCm, 120);
+  close(calibrated.candidates[0].sourcePosition.x, 150); close(calibrated.candidates[0].sourcePosition.y, 360);
   assert.throws(() => parsePatternSvg('<svg><rect width="10" height="20"/></svg>', 200), /viewBox/);
 
   const nonuniform = parsePatternSvg('<svg width="200mm" height="300mm" viewBox="10 20 100 100" preserveAspectRatio="none"><path d="M10 20H110V120H10Z"/></svg>');
@@ -146,6 +150,7 @@ try {
     assert.equal(result.hasPhysicalScale, true, 'real-case vectors preserve physical document scale');
     assert.ok(result.candidates.length > 0, 'real-case file yields selectable closed panels');
     const project = normalizeProject({ ...createDefaultProject('tshirt', 'Real-case import'), pieces: candidatesToPatternPieces(result.candidates), seams: [] });
+    assert.ok(result.candidates.every((candidate) => Number.isFinite(candidate.sourcePosition.x) && Number.isFinite(candidate.sourcePosition.y)));
     for (let i = 0; i < project.pieces.length; i++) {
       const bounds = geometry.getPatternBounds(project.pieces[i]);
       close(bounds.width / geometry.PATTERN_UNITS_PER_CM, result.candidates[i].widthCm);

@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import type { AvatarConfig } from '../types/cad';
+import type { BodyScale } from './bodyMeasurements';
+export { getBodyScale, getNeckY } from './bodyMeasurements';
+export type { BodyScale } from './bodyMeasurements';
 
 // Torso cross-sections measured from public/models/femaleMannequin.glb by analyze-mannequin-final.mjs.
 // [y, halfWidthX, halfDepthZ, zCenter] on a uniform 0.02 grid. Table is authored with front = -Z;
@@ -69,22 +72,6 @@ const PROFILE_MIN_Y = BODY_PROFILE[0][0];
 const PROFILE_MAX_Y = BODY_PROFILE[BODY_PROFILE.length - 1][0];
 const PROFILE_STEP = 0.02;
 
-/** Bust girth of the raw profile (cm), Ramanujan ellipse perimeter at y=1.22. Reference for girth scaling. */
-const REF_BUST_CM = 78.9;
-/** Body height (cm) the raw profile stands for: its shoulder crest (y=1.36) sits at 0.824 of total height. */
-const REF_HEIGHT_CM = 165;
-/** Neck base in raw profile units — garments hang from here. */
-const NECK_Y = 1.43;
-
-export interface BodyScale {
-  x: number;
-  y: number;
-  z: number;
-  waist: number;
-  hips: number;
-  shoulder: number;
-}
-
 export interface BodyCross {
   halfWidth: number;
   halfDepth: number;
@@ -111,36 +98,12 @@ const ARM_PATH: [number, number, number][] = [
 const ARM_Z = -0.04; // mirrored: arms sit slightly behind the body's center plane
 const REF_CHEST_CM = 92; // default AvatarConfig chest; arm girth scales off this
 
-function girthCm(halfWidth: number, halfDepth: number): number {
-  const h = ((halfWidth - halfDepth) / (halfWidth + halfDepth)) ** 2;
-  return Math.PI * (halfWidth + halfDepth) * (1 + 3 * h / (10 + Math.sqrt(4 - 3 * h))) * 100;
-}
-
-const REF_WAIST_CM = girthCm(0.112, 0.080);
-const REF_HIPS_CM = girthCm(0.170, 0.107);
-
 function blendGirth(y: number, lo: number, hi: number, start: number, end: number): number {
   return THREE.MathUtils.lerp(start, end, THREE.MathUtils.clamp((y - lo) / (hi - lo), 0, 1));
 }
 
-/** Independent girths shape each body zone; shoulders also set the arm roots. */
-export function getBodyScale(avatar: AvatarConfig): BodyScale {
-  const measured = (value: number | undefined, fallback: number) => Number.isFinite(value) ? value! : fallback;
-  const girth = THREE.MathUtils.clamp(measured(avatar.chestCircumference, 92) / REF_BUST_CM, 0.35, 2.8);
-  const height = THREE.MathUtils.clamp(measured(avatar.height, 175) / REF_HEIGHT_CM, 0.6, 1.4);
-  return { x: girth, y: height, z: girth,
-    waist: THREE.MathUtils.clamp(measured(avatar.waistCircumference, 68) / REF_WAIST_CM, 0.4, 3.6),
-    hips: THREE.MathUtils.clamp(measured(avatar.hipsCircumference, 96) / REF_HIPS_CM, 0.35, 2.6),
-    shoulder: THREE.MathUtils.clamp(measured(avatar.shoulderWidth, 40) / 42, 0.5, 1.8) };
-}
-
 export function getBodyBounds(s: BodyScale): { minY: number; maxY: number } {
   return { minY: PROFILE_MIN_Y * s.y, maxY: PROFILE_MAX_Y * s.y };
-}
-
-/** World Y of the neck base, where the topmost pattern point is anchored. */
-export function getNeckY(s: BodyScale): number {
-  return NECK_Y * s.y;
 }
 
 /** Cross-section of the scaled body at a world height. +Z is the front. */
@@ -213,5 +176,5 @@ export function getArmAxis(side: number, s: BodyScale, armGirth: number) {
 }
 
 export function getArmGirth(avatar: AvatarConfig): number {
-  return THREE.MathUtils.clamp((Number.isFinite(avatar.chestCircumference) ? avatar.chestCircumference : 92) / REF_CHEST_CM, 0.5, 2);
+  return THREE.MathUtils.clamp(Number.isFinite(avatar.chestCircumference) ? avatar.chestCircumference : 92, 30, 220) / REF_CHEST_CM;
 }

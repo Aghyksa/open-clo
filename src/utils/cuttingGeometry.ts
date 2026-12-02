@@ -1,10 +1,13 @@
 import type { PatternPiece } from '../types/cad';
 import { getPatternBounds, PATTERN_UNITS_PER_CM } from './patternGeometry';
+import ClipperLib from 'clipper-lib';
+import { getFoldBoundary, type FoldBoundary } from './foldGeometry';
 
 type XY = { x: number; y: number };
 export type CuttingSegment = { start: XY; end: XY };
 export interface PieceCuttingGeometry {
   grainline?: CuttingSegment;
+  foldLine?: CuttingSegment;
   notches: CuttingSegment[];
   cutOutline?: XY[];
   allowanceMessage: string;
@@ -85,9 +88,9 @@ function grainline(piece: PatternPiece, degrees: number): CuttingSegment | undef
   return { start: at(start + inset), end: at(end - inset) };
 }
 
-// Only simple convex straight outlines get an exact uniform miter offset; other shapes remain visibly uncut.
+// Keep exact convex offsets on the linear fast path.
 function convexAllowance(piece: PatternPiece, distance: number): XY[] | undefined {
-  if (piece.cutting?.onFold || Object.values(piece.edgeCurvatures || {}).some((c) => c.cpx !== 0 || c.cpy !== 0)) return;
+  if (Object.values(piece.edgeCurvatures || {}).some((c) => c.cpx !== 0 || c.cpy !== 0)) return;
   const side = winding(piece);
   if (!side || piece.points.length < 3) return;
   const edges = piece.points.map((p, i) => subtract(piece.points[(i + 1) % piece.points.length], p));
@@ -114,6 +117,67 @@ function convexAllowance(piece: PatternPiece, distance: number): XY[] | undefine
   return Math.abs(turn - side * Math.PI * 2) < .00001 ? outline : undefined;
 }
 
+function complexAllowance(piece: PatternPiece, distance: number): XY[] | undefined {
+  if (!Number.isFinite(distance) || distance <= 0 || !winding(piece)) return;
+  const outline: XY[] = [piece.points[0]], tolerance = .05 * PATTERN_UNITS_PER_CM / 10;
+  const append = (point: XY) => { if (outline.length >= 4096) return false; outline.push(point); return true; };
+  const mid = (a: XY, b: XY): XY => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const flatten = (a: XY, c: XY, b: XY, depth: number): boolean => {
+    const dx = b.x - a.x, dy = b.y - a.y, squared = dx * dx + dy * dy;
+    const t = squared ? Math.max(0, Math.min(1, ((c.x - a.x) * dx + (c.y - a.y) * dy) / squared)) : 0;
+    if (Math.hypot(c.x - a.x - t * dx, c.y - a.y - t * dy) <= tolerance) return append(b);
+    if (depth >= 16) return false;
+    const ac = mid(a, c), cb = mid(c, b), center = mid(ac, cb);
+    return flatten(a, ac, center, depth + 1) && flatten(center, cb, b, depth + 1);
+  };
+  for (let i = 0; i < piece.points.length; i++) {
+    const a = piece.points[i], b = piece.points[(i + 1) % piece.points.length], curve = piece.edgeCurvatures?.[i];
+    if (![a.x, a.y, b.x, b.y, curve?.cpx ?? 0, curve?.cpy ?? 0].every((value) => Number.isFinite(value) && Math.abs(value) <= 10000)
+      || Math.hypot(b.x - a.x, b.y - a.y) < EPSILON) return;
+    if (curve ? !flatten(a, { x: (a.x + b.x) / 2 + curve.cpx, y: (a.y + b.y) / 2 + curve.cpy }, b, 0) : !append(b)) return;
+  }
+  outline.pop();
+  const scale = 10000;
+  const path = outline.map((point) => ({ X: Math.round(point.x * scale), Y: Math.round(point.y * scale) }));
+  const simple = ClipperLib.Clipper.SimplifyPolygon(path, ClipperLib.PolyFillType.pftEvenOdd);
+  const area = Math.abs(ClipperLib.Clipper.Area(path));
+  const magnitude = path.reduce((max, point) => Math.max(max, Math.abs(point.X), Math.abs(point.Y)), 1);
+  const areaError = path.length * magnitude * magnitude * Number.EPSILON * 4;
+  const perimeter = (points: ClipperLib.Path) => points.reduce((sum, point, index) => {
+    const next = points[(index + 1) % points.length];
+    return sum + Math.hypot(next.X - point.X, next.Y - point.Y);
+  }, 0);
+  // Reject crossing outlines instead of silently changing the user's sewing geometry.
+  if (simple.length !== 1 || area <= areaError || Math.abs(Math.abs(ClipperLib.Clipper.Area(simple[0])) - area) > areaError) return;
+  const length = perimeter(path);
+  if (Math.abs(perimeter(simple[0]) - length) > Math.max(.001, length * 1e-10)) return;
+  const offset = new ClipperLib.ClipperOffset(2, tolerance * scale), result: ClipperLib.Paths = [];
+  offset.AddPath(simple[0], ClipperLib.JoinType.jtMiter, ClipperLib.EndType.etClosedPolygon);
+  offset.Execute(result, distance * scale);
+  if (result.length !== 1 || result[0].length < 3 || result[0].length > 8192) return;
+  return result[0].map((point) => ({ x: point.X / scale, y: point.Y / scale }));
+}
+
+function trimAllowanceToFold(outline: XY[], fold: FoldBoundary): XY[] | undefined {
+  const { start, end } = fold.line!;
+  const length = Math.hypot(end.x - start.x, end.y - start.y), x = (end.x - start.x) / length, y = (end.y - start.y) / length;
+  const nx = -y * fold.interiorSide!, ny = x * fold.interiorSide!;
+  let min = Infinity, max = -Infinity, depth = 0;
+  for (const point of outline) {
+    const u = (point.x - start.x) * x + (point.y - start.y) * y;
+    min = Math.min(min, u); max = Math.max(max, u);
+    depth = Math.max(depth, (point.x - start.x) * nx + (point.y - start.y) * ny);
+  }
+  const scale = 10000;
+  const at = (u: number, v: number) => ({ X: Math.round((start.x + x * u + nx * v) * scale), Y: Math.round((start.y + y * u + ny * v) * scale) });
+  const clip = new ClipperLib.Clipper(), result: ClipperLib.Paths = [];
+  clip.AddPath(outline.map((p) => ({ X: Math.round(p.x * scale), Y: Math.round(p.y * scale) })), ClipperLib.PolyType.ptSubject, true);
+  clip.AddPath([at(min - 1, 0), at(max + 1, 0), at(max + 1, depth + 1), at(min - 1, depth + 1)], ClipperLib.PolyType.ptClip, true);
+  clip.Execute(ClipperLib.ClipType.ctIntersection, result, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero);
+  return result.length === 1 && result[0].length >= 3 && result[0].length <= 8192
+    ? result[0].map((point) => ({ x: point.X / scale, y: point.Y / scale })) : undefined;
+}
+
 export function getPieceCuttingGeometry(piece: PatternPiece): PieceCuttingGeometry {
   const cutting = piece.cutting;
   if (!cutting || piece.points.length < 3) return { notches: [], allowanceMessage: 'Cutting details not set', labels: ['Cutting details not set'] };
@@ -135,13 +199,19 @@ export function getPieceCuttingGeometry(piece: PatternPiece): PieceCuttingGeomet
     }
   }
   const allowance = cutting.seamAllowanceMm;
-  const cutOutline = allowance > 0 ? convexAllowance(piece, allowance * PATTERN_UNITS_PER_CM / 10) : undefined;
-  const allowanceMessage = allowance === 0 ? '0 mm allowance; none added'
-    : cutOutline ? `${allowance} mm allowance added; outer blue line is cut outline`
-    : `${allowance} mm allowance recorded only; not added (${cutting.onFold ? 'fold edge must be specified' : 'unsupported curved, concave or degenerate outline'})`;
-  return { grainline: grainline(piece, cutting.grainlineAngle), notches, cutOutline, allowanceMessage,
-    labels: [`Cut ${cutting.quantity}${cutting.onFold ? ' on fold (verify fold edge)' : ''}`,
-      allowance === 0 ? 'Allowance 0 mm; none added' : `Allowance ${allowance} mm ${cutOutline ? 'added' : 'recorded only; not added'}`] };
+  const distance = allowance * PATTERN_UNITS_PER_CM / 10;
+  const fold = cutting.onFold ? getFoldBoundary(piece) : undefined;
+  const uniform = allowance > 0 && !fold?.error ? convexAllowance(piece, distance) || complexAllowance(piece, distance) : undefined;
+  const cutOutline = uniform && fold?.line ? trimAllowanceToFold(uniform, fold) : uniform;
+  const allowanceMessage = fold?.error ? `${allowance} mm allowance recorded only; not added (${fold.error})`
+    : allowance === 0 ? '0 mm allowance; none added'
+    : cutOutline ? `${allowance} mm allowance added${fold?.line ? '; 0 mm on fold boundary' : '; outer pink line is cut outline'}`
+    : `${allowance} mm allowance recorded only; not added (crossing, degenerate or overly complex outline)`;
+  return { grainline: grainline(piece, cutting.grainlineAngle), foldLine: fold?.line, notches, cutOutline, allowanceMessage,
+    labels: [`Cut ${cutting.quantity}${cutting.onFold ? ' on fold' : ''}`,
+      allowance === 0 ? 'Allowance 0 mm; none added' : `Allowance ${allowance} mm ${cutOutline ? 'added' : 'recorded only; not added'}`,
+      ...(cutting.onFold ? [fold?.line ? `Fold ${cutting.foldEdges!.length === 1 ? `edge ${cutting.foldEdges![0] + 1}`
+        : `edges ${cutting.foldEdges![0] + 1} to ${cutting.foldEdges!.at(-1)! + 1}`}; 0 mm allowance` : 'Fold boundary needs review'] : [])] };
 }
 
 export function getGrainlineSegments(line: CuttingSegment): CuttingSegment[] {

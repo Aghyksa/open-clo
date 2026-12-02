@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createApplication } from './server/app.mjs';
-import { normalizeProject } from './dist-server/projectData.mjs';
-const app = createApplication({ databasePath: ':memory:', normalizeProject, secureCookies: true,
-  publicOrigin: 'https://studio.example.test', staticDirectory: resolve('dist') });
-await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
-const base = `http://127.0.0.1:${app.server.address().port}`;
+const bundle = await mkdtemp(join(tmpdir(), 'openclo-production-'));
+let app;
 try {
+  // The Docker runtime ships the server bundle without the build's node_modules.
+  await cp('dist-server', bundle, { recursive: true });
+  const { normalizeProject } = await import(pathToFileURL(join(bundle, 'projectData.mjs')).href);
+  app = createApplication({ databasePath: ':memory:', normalizeProject, secureCookies: true,
+    publicOrigin: 'https://studio.example.test', staticDirectory: resolve('dist') });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
   const html = await readFile('dist/index.html','utf8');
   const asset = html.match(/src="([^"]+\.js)"/)[1];
   for (const [path, expected] of [['/',200],['/healthz',200],['/design/my-design',200],[asset,200],['/assets/missing.js',404],['/models/missing.glb',404],['/.env',404],['/%2eenv',404]]) {
@@ -27,4 +33,8 @@ try {
   assert.ok((await fetch(base + '/')).headers.get('content-security-policy').includes("worker-src 'self' blob:"));
   assert.equal((await fetch(base + '/api/projects')).status,401);
   console.log('production check OK: compiled validator, security headers, secure cookies, SPA routes, gzip and asset cache');
-} finally { await new Promise((resolve) => app.server.close(resolve)); app.close(); }
+} finally {
+  if (app?.server.listening) await new Promise((resolve) => app.server.close(resolve));
+  app?.close();
+  await rm(bundle, { recursive: true, force: true });
+}

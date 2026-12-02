@@ -72,20 +72,35 @@ export function getPatternEdgeLength(piece: PatternPiece, edge: number, start = 
   const from = Math.max(0, Math.min(1, start)), to = Math.max(0, Math.min(1, end));
   const curve = piece.edgeCurvatures?.[edge];
   if (!curve) return Math.hypot(b.x - a.x, b.y - a.y) * Math.abs(to - from) / PATTERN_UNITS_PER_CM;
-  const cx = (a.x + b.x) / 2 + curve.cpx, cy = (a.y + b.y) / 2 + curve.cpy;
-  const point = (t: number) => ({ x: (1 - t) ** 2 * a.x + 2 * (1 - t) * t * cx + t * t * b.x,
-    y: (1 - t) ** 2 * a.y + 2 * (1 - t) * t * cy + t * t * b.y });
-  let previous = point(from), length = 0;
-  for (let i = 1; i <= 32; i++) {
-    const next = point(from + (to - from) * i / 32);
-    length += Math.hypot(next.x - previous.x, next.y - previous.y);
-    previous = next;
-  }
-  return length / PATTERN_UNITS_PER_CM;
+  const speed = (t: number) => Math.hypot(b.x - a.x + 2 * curve.cpx * (1 - 2 * t), b.y - a.y + 2 * curve.cpy * (1 - 2 * t));
+  const lo = Math.min(from, to), hi = Math.max(from, to), middle = (lo + hi) / 2;
+  const first = speed(lo), center = speed(middle), last = speed(hi);
+  if (![first, center, last].every(Number.isFinite)) return NaN;
+  const integrate = (left: number, right: number, a: number, m: number, b: number, estimate: number, tolerance: number, depth: number): number => {
+    const mid = (left + right) / 2, l = speed((left + mid) / 2), r = speed((mid + right) / 2);
+    const leftArea = (mid - left) * (a + 4 * l + m) / 6, rightArea = (right - mid) * (m + 4 * r + b) / 6;
+    const error = leftArea + rightArea - estimate;
+    if (depth >= 16 || Math.abs(error) <= 15 * tolerance) return leftArea + rightArea + error / 15;
+    return integrate(left, mid, a, l, m, leftArea, tolerance / 2, depth + 1)
+      + integrate(mid, right, m, r, b, rightArea, tolerance / 2, depth + 1);
+  };
+  return integrate(lo, hi, first, center, last, (hi - lo) * (first + 4 * center + last) / 6, .00006, 0) / PATTERN_UNITS_PER_CM;
 }
 
 export function scaleGrainlineAngle(angle: number, x: number, y: number) {
   return Math.atan2(Math.sin(angle * Math.PI / 180) * x, Math.cos(angle * Math.PI / 180) * y) * 180 / Math.PI;
+}
+
+export function rotatePatternOutline(piece: PatternPiece, degrees: number): PatternPiece {
+  const angle = degrees * Math.PI / 180, cos = Math.cos(angle), sin = Math.sin(angle);
+  const rotate = <T extends { x: number; y: number }>(point: T): T => ({ ...point, x: point.x * cos - point.y * sin, y: point.x * sin + point.y * cos });
+  return { ...piece, points: piece.points.map(rotate),
+    edgeCurvatures: piece.edgeCurvatures && Object.fromEntries(Object.entries(piece.edgeCurvatures).map(([edge, curve]) => {
+      const point = rotate({ x: curve.cpx, y: curve.cpy }); return [edge, { cpx: point.x, cpy: point.y }];
+    })),
+    internalLines: piece.internalLines?.map((line) => ({ ...line, points: line.points.map(rotate) })),
+    graphics: piece.graphics?.map((graphic) => ({ ...rotate(graphic), rotation: graphic.rotation + angle })),
+    ...(piece.cutting ? { cutting: { ...piece.cutting, grainlineAngle: ((piece.cutting.grainlineAngle + degrees + 540) % 360) - 180 } } : {}) };
 }
 
 export function scalePatternPiece(piece: PatternPiece, x: number, y: number): PatternPiece {

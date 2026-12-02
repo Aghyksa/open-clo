@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'vite';
+import { createCheckServer } from './check-vite.mjs';
 
 const values = new Map();
 let storageFails = false;
@@ -8,7 +8,7 @@ globalThis.localStorage = {
   setItem: (key, value) => { if (storageFails) throw new Error('QuotaExceededError'); values.set(key, value); },
   removeItem: (key) => values.delete(key),
 };
-const server = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' });
+const server = await createCheckServer('error');
 try {
   const { useCloStore: store } = await server.ssrLoadModule('/src/store/useCloStore.ts');
   const data = await server.ssrLoadModule('/src/utils/projectData.ts');
@@ -84,6 +84,34 @@ try {
   assert.equal(store.getState().projects[0].name, 'Legacy design', 'legacy pattern exports remain importable');
   assert.ok(store.getState().avatar.height > 0 && store.getState().currentMaterial.density > 0, 'legacy imports receive safe complete defaults');
   assert.equal(store.getState().undoStack.length, 0, 'import starts a new project history');
+
+  reset();
+  const targetPiece = store.getState().pieces[0];
+  const samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  store.getState().setPieceFillColor(targetPiece.id, '#B1472A');
+  const gid = store.getState().addGraphicLayer(targetPiece.id, {
+    name: 'Motif', type: 'image', content: samplePng, x: 12, y: -8, width: 100, height: 80, scale: 1.1, rotation: 0.2, color: '#ffffff', opacity: 1,
+  });
+  store.getState().addReferenceImage({ name: 'Customer Ref', content: samplePng, x: 400, y: 200, width: 200, height: 260, locked: true, opacity: 0.9 });
+  store.getState().saveActiveProject();
+  const savedJson = JSON.parse(values.get('openclo_projects_v2'));
+  const normalized = data.normalizeProject(savedJson[0]);
+  const savedPiece = normalized.pieces.find((p) => p.id === targetPiece.id);
+  assert.equal(savedPiece.fillColor, '#B1472A', 'piece base fill survives save and normalizeProject');
+  assert.equal(savedPiece.graphics.length, 1, 'clipped piece artwork survives save and normalizeProject');
+  assert.equal(savedPiece.graphics[0].type, 'image');
+  assert.equal(savedPiece.graphics[0].content, samplePng);
+  assert.equal(normalized.referenceImages.length, 1, 'reference photo survives save and normalizeProject');
+  assert.throws(() => data.normalizeProject({
+    ...savedJson[0],
+    pieces: savedJson[0].pieces.map((p) => p.id === targetPiece.id ? { ...p, graphics: [{ ...savedPiece.graphics[0], content: 'https://evil.example/a.png' }] } : p),
+  }), /PNG, JPEG, WebP/i, 'external URLs are rejected in piece image artwork');
+  store.getState().undo(); // undo reference image
+  assert.equal(store.getState().referenceImages.length, 0, 'undo removes reference image');
+  store.getState().undo(); // undo graphic layer
+  assert.equal((store.getState().pieces.find((p) => p.id === targetPiece.id).graphics || []).length, 0, 'undo removes clipped artwork');
+  store.getState().redo();
+  assert.equal(store.getState().pieces.find((p) => p.id === targetPiece.id).graphics[0].id, gid, 'redo restores clipped artwork');
 
   reset();
   store.getState().saveActiveProject();

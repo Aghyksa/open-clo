@@ -7,8 +7,8 @@ export function AuthScreen() {
   const [mode, setMode] = useState<'login' | 'register' | 'recover'>('register');
   const [name, setName] = useState(''); const [email, setEmail] = useState('');
   const [password, setPassword] = useState(''); const [code, setCode] = useState('');
-  return <main className="min-h-dvh bg-[#f4f2eb] text-stone-900 flex flex-col">
-    <header className="px-6 md:px-12 py-6 flex gap-3 items-center"><Shirt className="text-teal-800" /><strong className="text-xl">OpenCLO</strong><span className="text-sm text-stone-500">Fashion starts here.</span></header>
+  return <main className="h-dvh overflow-y-auto bg-[#f4f2eb] text-stone-900 flex flex-col">
+    <header className="shrink-0 px-6 md:px-12 py-6 flex gap-3 items-center"><Shirt className="text-teal-800" /><strong className="text-xl">OpenCLO</strong><span className="text-sm text-stone-500">Fashion starts here.</span></header>
     <div className="flex-1 max-w-6xl w-full mx-auto grid lg:grid-cols-2 gap-12 lg:gap-20 items-center px-6 pb-12">
       <section className="pt-8"><p className="uppercase text-xs tracking-[.2em] text-teal-800 font-semibold mb-4">Your ideas. Your collection.</p>
         <h1 className="text-5xl md:text-6xl font-serif leading-[1.06] tracking-tight max-w-lg">Make the clothes<br />you imagine.</h1>

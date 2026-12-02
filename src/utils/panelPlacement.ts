@@ -1,5 +1,5 @@
 import type { AvatarConfig, PanelRole, PatternPiece } from '../types/cad';
-import { getBodyScale, getNeckY } from './avatarBody';
+import { getBodyScale, getNeckY } from './bodyMeasurements';
 
 export function getPanelPlacement(piece: PatternPiece, role: PanelRole | undefined, avatar: AvatarConfig): PatternPiece['placement'] {
   if (!role || role === 'other') return piece.placement;

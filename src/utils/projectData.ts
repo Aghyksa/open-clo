@@ -1,6 +1,7 @@
-import type { CloProject, PatternPiece, SeamEdge, GraphicDecal, FabricMaterial } from '../types/cad';
+import type { CloProject, PatternPiece, SeamEdge, SeamConnection, GraphicDecal, FabricMaterial, ReferenceImage } from '../types/cad';
 import { GARMENT_TEMPLATES, FABRIC_PRESETS, GRAPHIC_PRESETS, STITCH_PRESETS } from './patternPresets';
 import { arrangePatternPieces } from './patternGeometry';
+import { isFoldEdgeChain } from './foldGeometry';
 
 export function createDefaultProject(templateId = 'uniqlo-u-boxy-tee', name?: string): CloProject {
   const tmpl = GARMENT_TEMPLATES.find((t) => t.id === templateId) || GARMENT_TEMPLATES[0];
@@ -154,7 +155,11 @@ export function normalizePatternPiece(value: unknown, index = 0): PatternPiece {
     const details = record(item.cutting, 'Cutting details');
     const quantity = number(details.quantity, 1, 'Cut quantity', 1, 20);
     if (!Number.isInteger(quantity)) throw new Error('Cut quantity needs a whole number.');
+    const foldEdges = details.foldEdges === undefined ? undefined
+      : array(details.foldEdges, 'Fold edges', 512).map((edge) => number(edge, NaN, 'Fold edge', 0, points.length - 1));
+    if (foldEdges && !isFoldEdgeChain(foldEdges, points.length)) throw new Error('Fold edges must be distinct, consecutive outline edges.');
     cutting = { quantity, onFold: details.onFold === true,
+      ...(foldEdges === undefined ? {} : { foldEdges }),
       grainlineAngle: number(details.grainlineAngle, 0, 'Grainline angle', -360, 360),
       seamAllowanceMm: number(details.seamAllowanceMm, 0, 'Panel allowance', 0, 100),
       notches: array(details.notches ?? [], 'Notches', 64).map((value) => {
@@ -166,22 +171,42 @@ export function normalizePatternPiece(value: unknown, index = 0): PatternPiece {
   }
   const roles = ['front', 'back', 'leftSleeve', 'rightSleeve', 'hood', 'pocket', 'waistFront', 'waistBack', 'other'];
   if (item.role !== undefined && !roles.includes(item.role as string)) throw new Error('Unsupported panel placement role.');
+  const graphics = item.graphics === undefined ? undefined : array(item.graphics, 'Pattern graphics', 32).map((value, i) => {
+    const g = record(value, 'Pattern graphic');
+    if (!['text', 'logo', 'shape', 'image'].includes(g.type as string)) throw new Error('Unsupported pattern graphic.');
+    const isImage = g.type === 'image';
+    const content = text(g.content, isImage ? '' : 'Graphic', 'Graphic content', isImage ? 2 * 1024 * 1024 : 500);
+    if (isImage && !/^data:image\/(png|jpeg|webp|gif|svg\+xml)[;,]/i.test(content)) {
+      throw new Error('Artwork images must be included as PNG, JPEG, WebP, GIF, or SVG data.');
+    }
+    return {
+      id: text(g.id, `graphic-${i}`, 'Graphic ID'),
+      name: text(g.name, 'Graphic', 'Graphic name'),
+      type: g.type as 'text' | 'logo' | 'shape' | 'image',
+      content,
+      x: number(g.x, 0, 'Graphic X', -10000, 10000),
+      y: number(g.y, 0, 'Graphic Y', -10000, 10000),
+      scale: number(g.scale, 1, 'Graphic scale', 0.01, 20),
+      rotation: number(g.rotation, 0, 'Graphic rotation'),
+      color: color(g.color, '#ffffff'),
+      fontSize: number(g.fontSize, 24, 'Font size', 6, 200),
+      ...(g.width === undefined ? {} : { width: number(g.width, 180, 'Graphic width', 1, 10000) }),
+      ...(g.height === undefined ? {} : { height: number(g.height, 180, 'Graphic height', 1, 10000) }),
+      ...(g.flipX === true ? { flipX: true } : {}),
+      opacity: number(g.opacity, 1, 'Opacity', 0, 1),
+    };
+  });
+  if (graphics) uniqueIds(graphics, 'Pattern graphics');
   return { id: text(item.id, `piece-${index}`, 'Piece ID'), name: text(item.name, `Panel ${index + 1}`, 'Piece name'), points,
     position: { x: number(position.x, index * 150, 'Position X'), y: number(position.y, 100, 'Position Y') },
     rotation: number(item.rotation, 0, 'Pattern rotation'), color: color(item.color, '#94a3b8'),
+    ...(item.fillColor === undefined ? {} : { fillColor: color(item.fillColor, '#ffffff') }),
     locked: item.locked === true, visible: item.visible !== false, edgeCurvatures, internalLines, cutting,
     ...(item.role === undefined ? {} : { role: item.role as PatternPiece['role'] }),
     placement: placement ? { origin3D: vector(placement.origin3D, [0, 1.1, 0.15]), rotation3D: vector(placement.rotation3D, [0, 0, 0]),
       ...(placement.anchorY === undefined ? {} : { anchorY: number(placement.anchorY, 0, 'Anchor height', 0, 3) }),
       ...(placement.surface === 'hood' ? { surface: 'hood' as const } : {}) } : { origin3D: [0, 1.1, 0.15], rotation3D: [0, 0, 0] },
-    ...(item.graphics === undefined ? {} : { graphics: array(item.graphics, 'Pattern graphics', 32).map((value, i) => {
-      const g = record(value, 'Pattern graphic');
-      if (!['text', 'logo', 'shape'].includes(g.type as string)) throw new Error('Unsupported pattern graphic.');
-      return { id: text(g.id, `graphic-${i}`, 'Graphic ID'), name: text(g.name, 'Graphic', 'Graphic name'), type: g.type as 'text' | 'logo' | 'shape',
-        content: text(g.content, 'Graphic', 'Graphic content', 500), x: number(g.x, 0, 'Graphic X'), y: number(g.y, 0, 'Graphic Y'),
-        scale: number(g.scale, 1, 'Graphic scale', 0.01, 20), rotation: number(g.rotation, 0, 'Graphic rotation'),
-        color: color(g.color, '#ffffff'), fontSize: number(g.fontSize, 24, 'Font size', 6, 200), opacity: number(g.opacity, 1, 'Opacity', 0, 1) };
-    }) }) };
+    ...(graphics === undefined ? {} : { graphics }) };
 }
 
 function graphic(value: unknown, index: number): GraphicDecal {
@@ -231,10 +256,12 @@ export function normalizeProject(value: unknown): CloProject {
   };
   const seams = array(item.seams ?? [], 'Seams', 2048).map((value, i) => {
     const seam = record(value, 'Seam');
+    if (seam.pairing !== undefined && seam.pairing !== 'directed' && seam.pairing !== 'automatic') throw new Error('Unsupported seam pairing.');
     const stitchType = seam.stitchType ?? defaults.stitchSettings.defaultType;
     if (!STITCH_PRESETS.some((stitch) => stitch.id === stitchType)) throw new Error('Unsupported stitch type.');
     return { id: text(seam.id, `seam-${i}`, 'Seam ID'), edgeA: seamEdge(seam.edgeA), edgeB: seamEdge(seam.edgeB),
       strength: number(seam.strength, 1, 'Seam strength', 0, 2), reversed: seam.reversed === true,
+      ...(seam.pairing === undefined ? {} : { pairing: seam.pairing as SeamConnection['pairing'] }),
       stitchType: stitchType as CloProject['stitchSettings']['defaultType'], threadColor: color(seam.threadColor, '#f8fafc'),
       seamAllowanceMm: number(seam.seamAllowanceMm, 12, 'Seam allowance', 0, 100) };
   });
@@ -254,6 +281,26 @@ export function normalizeProject(value: unknown): CloProject {
   const zones = item.colorZones === undefined ? {} : record(item.colorZones, 'Color zones');
   const decals = array(item.decals ?? [], 'Artwork layers', 64).map(graphic);
   uniqueIds(decals, 'Artwork layers');
+  const referenceImages: ReferenceImage[] | undefined = item.referenceImages === undefined ? undefined
+    : array(item.referenceImages, 'Reference images', 16).map((value, i) => {
+      const ref = record(value, 'Reference image');
+      const content = text(ref.content, '', 'Reference image content', 2 * 1024 * 1024);
+      if (!/^data:image\/(png|jpeg|webp|gif|svg\+xml)[;,]/i.test(content)) {
+        throw new Error('Reference images must be included as PNG, JPEG, WebP, GIF, or SVG data.');
+      }
+      return {
+        id: text(ref.id, `ref-${i}`, 'Reference image ID'),
+        name: text(ref.name, 'Reference photo', 'Reference image name'),
+        content,
+        x: number(ref.x, 0, 'Reference X', -100000, 100000),
+        y: number(ref.y, 0, 'Reference Y', -100000, 100000),
+        width: number(ref.width, 240, 'Reference width', 1, 10000),
+        height: number(ref.height, 240, 'Reference height', 1, 10000),
+        locked: ref.locked !== false,
+        opacity: number(ref.opacity, 0.9, 'Reference opacity', 0.05, 1),
+      };
+    });
+  if (referenceImages) uniqueIds(referenceImages, 'Reference images');
   return { schemaVersion: 1, id: text(item.id, defaults.id, 'Project ID'), name: text(item.name, defaults.name, 'Project name'),
     createdAt: number(item.createdAt, defaults.createdAt, 'Creation date', 0, Number.MAX_SAFE_INTEGER),
     updatedAt: number(item.updatedAt, defaults.updatedAt, 'Update date', 0, Number.MAX_SAFE_INTEGER), templateId: templateId === 'custom-pattern' ? templateId : template?.id || 'tshirt', pieces, seams, currentMaterial, customColor,
@@ -263,6 +310,7 @@ export function normalizeProject(value: unknown): CloProject {
       return { patternSource: { format: source.format as 'svg' | 'cdr', name: text(source.name, 'Imported pattern', 'Source file name', 200) } };
     })()),
     colorZones: Object.fromEntries(colorKeys.map((key) => [key, color(zones[key], customColor)])), decals,
+    ...(referenceImages === undefined ? {} : { referenceImages }),
     avatar: { gender: avatar.gender === 'male' ? 'male' : 'female', showSkin: avatar.showSkin !== false,
       height: number(avatar.height, 175, 'Body height', 80, 230), chestCircumference: number(avatar.chestCircumference, 92, 'Chest', 30, 220),
       waistCircumference: number(avatar.waistCircumference, 68, 'Waist', 25, 220), hipsCircumference: number(avatar.hipsCircumference, 96, 'Hips', 35, 240),

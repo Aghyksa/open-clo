@@ -1,9 +1,9 @@
 // Self-check for the pattern -> 3D drape pipeline. Run: node check-drape.mjs
 // Uses the project's own Vite resolution, so no extra tooling is needed.
 import assert from 'node:assert/strict';
-import { createServer } from 'vite';
+import { createCheckServer } from './check-vite.mjs';
 
-const server = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' });
+const server = await createCheckServer('error');
 const presets = await server.ssrLoadModule('/src/utils/patternPresets.ts');
 const { ClothSimulator } = await server.ssrLoadModule('/src/utils/clothSimulation.ts');
 const { getBodyCrossSection, getBodyScale } = await server.ssrLoadModule('/src/utils/avatarBody.ts');

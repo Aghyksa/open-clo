@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'vite';
+import { createCheckServer } from './check-vite.mjs';
 
-const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' });
+const server = await createCheckServer('error');
 try {
   const presets = await server.ssrLoadModule('/src/utils/patternPresets.ts');
   const { ClothSimulator } = await server.ssrLoadModule('/src/utils/clothSimulation.ts');
@@ -10,6 +10,12 @@ try {
   const avatar = { gender: 'female', height: 175, chestCircumference: 92, waistCircumference: 68,
     hipsCircumference: 96, shoulderWidth: 40, showSkin: true };
   const fabric = presets.FABRIC_PRESETS[0];
+  for (const height of [80, 92, 98, 120, 175, 230]) {
+    assert.ok(Math.abs(getBodyScale({ ...avatar, height }).y * 165 - height) < 1e-9, 'every supported child or adult height is respected');
+  }
+  for (const shoulderWidth of [15, 20, 28, 40, 75]) {
+    assert.ok(Math.abs(getBodyScale({ ...avatar, shoulderWidth }).shoulder * 42 - shoulderWidth) < 1e-9, 'small child shoulder widths are not clamped to adult sizes');
+  }
   const cross = (config, rawY) => {
     const scale = getBodyScale(config);
     return getBodyCrossSection(rawY * scale.y, scale);

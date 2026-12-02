@@ -2,83 +2,12 @@ import type {
   PatternPiece,
   FabricMaterial,
   SeamConnection,
-  SeamEdge,
   StitchType,
 } from '../types/cad';
 import { getPatternBounds, PATTERN_UNITS_PER_CM } from './patternGeometry';
 import { getGrainlineSegments, getPieceCuttingGeometry } from './cuttingGeometry';
 
-interface ChainRef {
-  pieceId: string;
-  points: { x: number; y: number }[];
-  edgeIndex: number;
-  reverse?: boolean;
-  internalLineId?: string;
-}
-
-function chainEdgeLength(ref: ChainRef): number {
-  const a = ref.points[ref.edgeIndex];
-  const b = ref.points[(ref.edgeIndex + 1) % ref.points.length];
-  return Math.hypot(b.x - a.x, b.y - a.y);
-}
-
-function chainCuts(chain: ChainRef[]): number[] {
-  const total = chain.reduce((sum, ref) => sum + chainEdgeLength(ref), 0) || 1;
-  const cuts = [0];
-  let acc = 0;
-  for (const ref of chain) {
-    acc += chainEdgeLength(ref) / total;
-    cuts.push(Math.min(1, acc));
-  }
-  return cuts;
-}
-
-/**
- * Sew two edge chains by matching arc length, splitting wherever either side changes edge.
- * Lets a rib band attach across a whole neckline, or a sleeve cap across two armhole edges.
- */
-function sewChain(
-  idPrefix: string,
-  chainA: ChainRef[],
-  chainB: ChainRef[],
-  stitchType: StitchType = 'overlock',
-  strength = 1,
-): SeamConnection[] {
-  const cutsA = chainCuts(chainA);
-  const cutsB = chainCuts(chainB);
-  const marks = Array.from(new Set([...cutsA, ...cutsB])).sort((x, y) => x - y);
-
-  const slice = (chain: ChainRef[], cuts: number[], u0: number, u1: number): SeamEdge => {
-    const mid = (u0 + u1) / 2;
-    let i = 0;
-    while (i < chain.length - 1 && mid > cuts[i + 1]) i++;
-    const span = cuts[i + 1] - cuts[i] || 1;
-    const clamp = (v: number) => Math.min(1, Math.max(0, v));
-    let start = clamp((u0 - cuts[i]) / span);
-    let end = clamp((u1 - cuts[i]) / span);
-    if (chain[i].reverse) {
-      start = 1 - start;
-      end = 1 - end;
-    }
-    return { pieceId: chain[i].pieceId, edgeIndex: chain[i].edgeIndex, paramStart: start, paramEnd: end,
-      ...(chain[i].internalLineId ? { internalLineId: chain[i].internalLineId } : {}) };
-  };
-
-  const seams: SeamConnection[] = [];
-  for (let k = 0; k + 1 < marks.length; k++) {
-    const u0 = marks[k];
-    const u1 = marks[k + 1];
-    if (u1 - u0 < 1e-6) continue;
-    seams.push({
-      id: `${idPrefix}-${k}`,
-      edgeA: slice(chainA, cutsA, u0, u1),
-      edgeB: slice(chainB, cutsB, u0, u1),
-      strength,
-      stitchType,
-    });
-  }
-  return seams;
-}
+import { sewChain, type PresetChainRef as ChainRef } from './seamChains';
 
 export interface StitchPreset {
   id: StitchType;
@@ -1514,6 +1443,11 @@ export function exportPatternsToSvg(pieces: PatternPiece[]): string {
   const viewBox = `${minX - padding} ${minY - padding} ${width} ${height}`;
   const escape = (text: string) => text.replace(/[&<>"']/g, (char) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[char]!);
+  const isDarkFill = (hex?: string) => {
+    if (!hex || !/^#[\da-f]{6}$/i.test(hex)) return false;
+    const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+    return 0.299 * r + 0.587 * g + 0.114 * b < 145;
+  };
   const paths = valid.map((piece, index) => {
     let d = `M ${piece.points[0].x} ${piece.points[0].y}`;
     for (let i = 0; i < piece.points.length; i++) {
@@ -1523,27 +1457,53 @@ export function exportPatternsToSvg(pieces: PatternPiece[]): string {
         : ` L ${b.x} ${b.y}`;
     }
     d += ' Z';
-    const graphicsSvg = (piece.graphics || []).map((g) =>
-      `<text x="${g.x}" y="${g.y}" transform="rotate(${g.rotation * 180 / Math.PI} ${g.x} ${g.y})" font-size="${(g.fontSize || 12) * g.scale}" fill="${escape(g.color)}" text-anchor="middle" opacity="${g.opacity}">${escape(g.content)}</text>`).join('\n');
+    const clipId = `clip-piece-${index}`;
+    const baseFillSvg = piece.fillColor
+      ? `<path data-export-background="true" data-base-fill="true" d="${d}" fill="${escape(piece.fillColor)}" stroke="none" />`
+      : '';
+    const graphicsList = piece.graphics || [];
+    const graphicsItems = graphicsList.map((g) => {
+      const deg = g.rotation * 180 / Math.PI;
+      const flip = g.flipX ? ' scale(-1 1)' : '';
+      if (g.type === 'image') {
+        const w = (g.width ?? 180) * g.scale;
+        const h = (g.height ?? 180) * g.scale;
+        return `<image href="${escape(g.content)}" x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}" preserveAspectRatio="none" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" opacity="${g.opacity}" />`;
+      }
+      return `<text x="0" y="0" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" font-size="${(g.fontSize || 12) * g.scale}" fill="${escape(g.color)}" text-anchor="middle" dominant-baseline="central" opacity="${g.opacity}">${escape(g.content)}</text>`;
+    }).join('\n');
+    const graphicsSvg = graphicsList.length
+      ? `<defs><clipPath id="${clipId}"><path d="${d}" /></clipPath></defs>\n      <g clip-path="url(#${clipId})">${graphicsItems}</g>`
+      : '';
     const internalSvg = (piece.internalLines || []).filter((line) => line.points.length > 1).map((line) =>
       `<polyline data-line="${escape(line.id)}" points="${line.points.map((point) => `${point.x},${point.y}`).join(' ')}" fill="none" stroke="#64748b" stroke-width="0.3" stroke-dasharray="2 2" />`).join('\n');
     const local = getPatternBounds(piece);
+    const centerX = (local.minX + local.maxX) / 2;
+    const centerY = (local.minY + local.maxY) / 2;
     const marks = cutting[index];
     const linePath = (lines: { start: { x: number; y: number }; end: { x: number; y: number } }[]) =>
       lines.map((line) => `M ${line.start.x} ${line.start.y} L ${line.end.x} ${line.end.y}`).join(' ');
     const grainlineSvg = marks.grainline ? `<path data-grainline="${piece.cutting?.grainlineAngle}" d="${linePath(getGrainlineSegments(marks.grainline))}" fill="none" stroke="#166534" stroke-width="0.4" />` : '';
+    const foldSvg = marks.foldLine ? `<path data-fold-boundary="${piece.cutting!.foldEdges!.join(',')}" d="${linePath([marks.foldLine])}" fill="none" stroke="#9333ea" stroke-width="0.6" stroke-dasharray="3 2" />` : '';
     const notchesSvg = marks.notches.length ? `<path data-notch="registration" d="${linePath(marks.notches)}" fill="none" stroke="#1e293b" stroke-width="0.4" />` : '';
-    const cutSvg = marks.cutOutline ? `<polygon data-cut-outline="allowance-added" points="${marks.cutOutline.map((p) => `${p.x},${p.y}`).join(' ')}" fill="none" stroke="#2563eb" stroke-width="0.4" />` : '';
-    const labelsSvg = marks.labels.map((label, i) => `<text x="${(local.minX + local.maxX) / 2}" y="${local.maxY + 6 + i * 4}" font-family="sans-serif" font-size="3" fill="#1e293b" text-anchor="middle">${escape(label)}</text>`).join('\n');
+    const cutSvg = marks.cutOutline ? `<polygon data-cut-outline="allowance-added" points="${marks.cutOutline.map((p) => `${p.x},${p.y}`).join(' ')}" fill="none" stroke="#ec4899" stroke-width="0.35" />` : '';
+    const centerTextColor = isDarkFill(piece.fillColor) ? '#ffffff' : '#1e293b';
+    const qtySvg = piece.cutting
+      ? `<text data-cut-quantity="${piece.cutting.quantity}" x="${centerX}" y="${centerY + 4.5}" font-family="sans-serif" font-size="3" fill="${centerTextColor}" text-anchor="middle">${piece.cutting.quantity} x</text>`
+      : '';
+    const labelsSvg = marks.labels.map((label, i) => `<text x="${centerX}" y="${local.maxY + 6 + i * 4}" font-family="sans-serif" font-size="3" fill="#1e293b" text-anchor="middle">${escape(label)}</text>`).join('\n');
     return `
     <g id="${escape(piece.id)}" transform="translate(${piece.position.x} ${piece.position.y}) rotate(${piece.rotation * 180 / Math.PI})">
       <title>${escape(piece.name)}: ${escape(marks.allowanceMessage)}</title>
-      <path data-pattern-outline="allowance-basis" d="${d}" fill="none" stroke="#1e293b" stroke-width="0.4" stroke-linejoin="round" />
-      <text x="${(local.minX + local.maxX) / 2}" y="${(local.minY + local.maxY) / 2}" font-family="sans-serif" font-size="3" fill="#1e293b" text-anchor="middle">${escape(piece.name)}</text>
+      ${baseFillSvg}
       ${graphicsSvg}
+      <path data-pattern-outline="allowance-basis" d="${d}" fill="none" stroke="#1e293b" stroke-width="0.4" stroke-linejoin="round" />
+      <text data-piece-label="true" x="${centerX}" y="${piece.cutting ? centerY - 1 : centerY}" font-family="sans-serif" font-size="3.5" font-weight="600" fill="${centerTextColor}" text-anchor="middle">${escape(piece.name)}</text>
+      ${qtySvg}
       ${internalSvg}
       ${cutSvg}
       ${grainlineSvg}
+      ${foldSvg}
       ${notchesSvg}
       ${labelsSvg}
     </g>`;
@@ -1558,12 +1518,12 @@ export function exportPatternsToSvg(pieces: PatternPiece[]): string {
     <text x="${calibrationX}" y="${calibrationY + 66}">100 × 100 mm calibration</text>
     <text x="${calibrationX + 72}" y="${calibrationY + 5}">Print at 100% / actual size. Disable fit to page.</text>
     <text x="${calibrationX + 72}" y="${calibrationY + 12}">Measure the square before cutting.</text>
-    <text x="${calibrationX + 72}" y="${calibrationY + 24}">Black: original outline. Blue: generated cut allowance.</text>
+    <text x="${calibrationX + 72}" y="${calibrationY + 24}">Black: original outline. Pink: generated seam allowance.</text>
     <text x="${calibrationX + 72}" y="${calibrationY + 31}">Green: recorded grainline. Short ticks: notch registration.</text>
     <text x="${calibrationX + 72}" y="${calibrationY + 43}">Check that the original outline is the sewing line</text>
     <text x="${calibrationX + 72}" y="${calibrationY + 50}">before adding allowance. Verify fold edges and cut quantities.</text>
-    <text x="${calibrationX + 72}" y="${calibrationY + 62}">Curved, concave or fold pieces: allowance recorded only,</text>
-    <text x="${calibrationX + 72}" y="${calibrationY + 69}">not added. Draft and check those cut lines separately.</text>
+    <text x="${calibrationX + 72}" y="${calibrationY + 62}">Purple dashed: place on fabric fold; 0 mm allowance.</text>
+    <text x="${calibrationX + 72}" y="${calibrationY + 69}">Recorded only: allowance is not added; review cut lines.</text>
   </g>
 </svg>`;
 }

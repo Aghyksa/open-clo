@@ -18,6 +18,7 @@ export async function workspaceRequest<T>(path: string, method = 'GET', data?: u
   const payload = await response.json().catch(() => null);
   if (!response.ok && expectedAccount && (response.status === 401 || payload?.error?.message?.includes('account changed'))) useWorkspaceStore.setState({ needsReauthentication: true });
   if (!response.ok) throw new ApiError(response.status, payload?.error?.message || 'The server could not complete this action. Try again.');
+  if (payload === null || typeof payload !== 'object') throw new ApiError(response.status, 'The server returned an incomplete response. Try again. Your edits are still here.');
   return payload as T;
 }
 const savedProjects = new Map<string, { version: number; project: CloProject }>();
@@ -126,10 +127,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       finally { set({ busy: false }); }
     },
     returnToWorkspace: async () => {
-      await useCloStore.getState().saveActiveProject();
-      if (!useCloStore.getState().isSaved) { set({ error: 'Your edits are not saved yet. Retry Save or download a backup before leaving the editor.' }); return; }
-      try { await get().refreshDesigns(); set({ page: 'workspace', error: null }); }
-      catch (error) { set({ error: (error as Error).message }); }
+      try {
+        await useCloStore.getState().saveActiveProject();
+        if (useCloStore.getState().isSaved) {
+          await get().refreshDesigns();
+          if (useCloStore.getState().isSaved) {
+            set({ page: 'workspace', error: null });
+            return;
+          }
+        }
+        set({ error: 'Your edits are not saved yet. Retry Save or download a backup before leaving the editor.' });
+      } catch (error) { set({ error: (error as Error).message }); }
     },
     signOut: async () => {
       set({ busy: true, error: null });
@@ -170,8 +178,12 @@ setProjectPersistence((projects) => {
     if (!upserts.length && !deletes.length) return;
     const result = await workspaceRequest<{ saved: { id: string; version: number }[] }>('/projects/batch', 'POST', { upserts, deletes });
     if (generation !== accountGeneration) return;
-    const byId = new Map(upserts.map((item) => [item.project.id, item.project]));
-    for (const saved of result.saved) savedProjects.set(saved.id, { version: saved.version, project: byId.get(saved.id)! });
+    const acknowledged = Array.isArray(result.saved) && new Map(result.saved.map((item) => [item?.id, item?.version]));
+    if (!acknowledged || result.saved.length !== upserts.length
+      || upserts.some(({ project, version }) => acknowledged.get(project.id) !== version + 1)) {
+      throw new Error('The server did not confirm your save. Your edits are still here.');
+    }
+    for (const { project, version } of upserts) savedProjects.set(project.id, { version: version + 1, project });
     for (const item of deletes) savedProjects.delete(item.id);
   };
   const task = saveQueue.catch(() => {}).then(run);

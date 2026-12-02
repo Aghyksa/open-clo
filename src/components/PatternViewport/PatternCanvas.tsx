@@ -4,7 +4,7 @@ import { getPatternBounds, getPatternEdgeLength, PATTERN_UNITS_PER_CM } from '..
 import { getGrainlineSegments, getPieceCuttingGeometry } from '../../utils/cuttingGeometry';
 import { dragCurvature, findPatternEdge, isPointInPattern, localPoint, rotationDelta, scalePatternShape, seamLocalPoints, useCanvasPointers } from '../../utils/canvasInteraction';
 import { TOOLS } from '../UI/editorTools';
-import type { PatternPiece, SeamEdge, AvatarConfig, Avatar2DConfig, PatchPresetType, EdgeCurvature } from '../../types/cad';
+import type { PatternPiece, SeamEdge, AvatarConfig, Avatar2DConfig, PatchPresetType, EdgeCurvature, ReferenceImage } from '../../types/cad';
 import {
   ZoomIn,
   ZoomOut,
@@ -20,17 +20,42 @@ import {
   Trash2,
   Plus,
   Shapes,
+  Printer,
+  FlipHorizontal2,
+  Maximize,
+  Check,
+  ImageOff,
 } from 'lucide-react';
+import {
+  prepareArtworkFile,
+  fitArtworkToPiece,
+  getGraphicDimensions,
+  isPointInPieceGraphic,
+  findPieceGraphicHandle,
+  isDarkHex,
+} from './artworkUtils';
+import { PieceContextMenu } from './PieceContextMenu';
+import { PrintLayoutModal } from './PrintLayoutModal';
+
+const RULER_SIZE = 24;
 
 export const PatternCanvas: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const artworkFileInputRef = useRef<HTMLInputElement | null>(null);
+  const artworkTargetPieceIdRef = useRef<string | null>(null);
+  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const clipboardPieceRef = useRef<PatternPiece | null>(null);
+  const pasteCountRef = useRef(0);
 
   const {
+    projects,
+    activeProjectId,
     setCanvasViewMode,
     activeTemplateId,
     patternLayoutRevision,
     pieces,
     seams,
+    referenceImages,
     selectedPieceId,
     selectedVertexIndex,
     activeTool,
@@ -65,6 +90,15 @@ export const PatternCanvas: React.FC = () => {
     endEdit,
     cancelEdit,
     updatePieceShape,
+    addGraphicLayer,
+    updateGraphicLayer,
+    removeGraphicLayer,
+    setPieceFillColor,
+    reorderPiece,
+    pastePiece,
+    addReferenceImage,
+    updateReferenceImage,
+    removeReferenceImage,
     // Free-Sew & Edit-Sew
     pendingFreeSewEdge,
     setPendingFreeSewEdge,
@@ -72,6 +106,34 @@ export const PatternCanvas: React.FC = () => {
     setSelectedSeamId,
     reverseSeam,
   } = useCloStore();
+
+  const [imageTick, setImageTick] = useState(0);
+  const [hasClipboard, setHasClipboard] = useState(false);
+  const [showPrintLayout, setShowPrintLayout] = useState(false);
+  const [editingArtwork, setEditingArtwork] = useState<{ pieceId: string; graphicId: string } | null>(null);
+  const [pieceContextMenu, setPieceContextMenu] = useState<{
+    x: number;
+    y: number;
+    pieceId: string | null;
+    refId?: string | null;
+    world: { x: number; y: number };
+  } | null>(null);
+  const [dropHover, setDropHover] = useState<{
+    pieceId: string | null;
+    pieceName?: string;
+    screenX: number;
+    screenY: number;
+  } | null>(null);
+
+  const getCachedImage = useCallback((src: string): HTMLImageElement | null => {
+    const existing = imageCacheRef.current.get(src);
+    if (existing) return existing.complete && existing.naturalWidth > 0 ? existing : null;
+    const img = new Image();
+    img.onload = () => setImageTick((t) => t + 1);
+    imageCacheRef.current.set(src, img);
+    img.src = src;
+    return null;
+  }, []);
 
   // Container dimensions for non-stretching high-DPI canvas
   const [canvasDims, setCanvasDims] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -93,14 +155,30 @@ export const PatternCanvas: React.FC = () => {
   const fitView = useCallback((targetPieces = useCloStore.getState().pieces) => {
     const visible = targetPieces.filter((piece) => piece.visible !== false && piece.points.length >= 3);
     if (!visible.length || !canvasDims.width || !canvasDims.height) return;
-    const bounds = visible.map((piece) => getPatternBounds(piece, true));
+    const bounds = visible.map((piece) => {
+      const box = getPatternBounds(piece, true), cutting = getPieceCuttingGeometry(piece);
+      const cos = Math.cos(piece.rotation), sin = Math.sin(piece.rotation);
+      const include = (point: { x: number; y: number }) => {
+        const x = piece.position.x + point.x * cos - point.y * sin, y = piece.position.y + point.x * sin + point.y * cos;
+        box.minX = Math.min(box.minX, x); box.maxX = Math.max(box.maxX, x);
+        box.minY = Math.min(box.minY, y); box.maxY = Math.max(box.maxY, y);
+      };
+      cutting.cutOutline?.forEach(include);
+      cutting.notches.forEach((line) => { include(line.start); include(line.end); });
+      return box;
+    });
     const left = Math.min(...bounds.map((b) => b.minX)), top = Math.min(...bounds.map((b) => b.minY));
     const width = Math.max(...bounds.map((b) => b.maxX)) - left;
     const height = Math.max(...bounds.map((b) => b.maxY)) - top;
-    const scale = Math.max(0.08, Math.min(1.5, (canvasDims.width - 64) / Math.max(1, width),
-      (canvasDims.height - 180) / Math.max(1, height)));
-    setViewState({ scale, offsetX: (canvasDims.width - width * scale) / 2 - left * scale,
-      offsetY: 100 + (canvasDims.height - 180 - height * scale) / 2 - top * scale });
+    const availableWidth = Math.max(1, canvasDims.width - RULER_SIZE - 48);
+    const availableHeight = Math.max(1, canvasDims.height - RULER_SIZE - 120);
+    const scale = Math.max(0.08, Math.min(1.5, availableWidth / Math.max(1, width),
+      availableHeight / Math.max(1, height)));
+    setViewState({
+      scale,
+      offsetX: RULER_SIZE + 24 + (availableWidth - width * scale) / 2 - left * scale,
+      offsetY: RULER_SIZE + 20 + (availableHeight - height * scale) / 2 - top * scale,
+    });
   }, [canvasDims.width, canvasDims.height]);
   const pieceSet = pieces.map((piece) => piece.id).join(',');
   useEffect(() => {
@@ -109,8 +187,7 @@ export const PatternCanvas: React.FC = () => {
   }, [fitView, activeTemplateId, pieceSet, patternLayoutRevision]);
 
   // Layers panel overlay toggle
-  const [showLayersOverlay, setShowLayersOverlay] = useState(false);
-  const [showAvatarControls, setShowAvatarControls] = useState(false);
+  const [openPanel, setOpenPanel] = useState<'pieces' | 'body' | null>(null);
   const [showPatchModal, setShowPatchModal] = useState(false);
 
   // CLO3D-Style Sewing hover state & interactive preview
@@ -199,7 +276,7 @@ export const PatternCanvas: React.FC = () => {
   // Dragging state
   const isDraggingRef = useRef(false);
   const dragModeRef = useRef<
-    'pan' | 'piece' | 'vertex' | 'scale' | 'rotate' | 'curve' | 'avatar-guide' | 'cut' | null
+    'pan' | 'piece' | 'vertex' | 'scale' | 'rotate' | 'curve' | 'avatar-guide' | 'cut' | 'artwork-move' | 'artwork-scale' | 'artwork-rotate' | 'ref-move' | null
   >(null);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const draggedPieceIdRef = useRef<string | null>(null);
@@ -210,6 +287,128 @@ export const PatternCanvas: React.FC = () => {
   const initialShapeRef = useRef<Pick<PatternPiece, 'points' | 'edgeCurvatures' | 'internalLines' | 'cutting'>>({ points: [] });
   const initialDragAngleRef = useRef(0);
   const initialVertexPosRef = useRef({ x: 0, y: 0 });
+  const initialArtworkRef = useRef<{ x: number; y: number; scale: number; rotation: number; width: number; height: number; startDist: number; startAngle: number } | null>(null);
+  const draggedRefIdRef = useRef<string | null>(null);
+  const initialRefPosRef = useRef({ x: 0, y: 0 });
+
+  const activeEditingArtwork = React.useMemo(() => {
+    if (!editingArtwork) return null;
+    const p = pieces.find((item) => item.id === editingArtwork.pieceId);
+    return p && p.graphics?.some((g) => g.id === editingArtwork.graphicId) ? editingArtwork : null;
+  }, [editingArtwork, pieces]);
+
+  const placeArtworkFileInPiece = useCallback(async (
+    file: File,
+    pieceId: string,
+    dropWorld?: { x: number; y: number }
+  ) => {
+    const piece = useCloStore.getState().pieces.find((p) => p.id === pieceId);
+    if (!piece) return;
+    if (piece.locked) {
+      setSeamToast(`${piece.name} is locked. Unlock it first.`);
+      return;
+    }
+    try {
+      const prepared = await prepareArtworkFile(file);
+      const dropLocal = dropWorld ? localPoint(dropWorld, piece.position, piece.rotation) : undefined;
+      const fitted = fitArtworkToPiece(piece, prepared.naturalWidth, prepared.naturalHeight, dropLocal);
+      const graphicId = addGraphicLayer(piece.id, {
+        name: prepared.name,
+        type: 'image',
+        content: prepared.dataUrl,
+        x: fitted.x,
+        y: fitted.y,
+        width: fitted.width,
+        height: fitted.height,
+        scale: 1,
+        rotation: 0,
+        color: '#ffffff',
+        opacity: 1,
+      });
+      selectPiece(piece.id);
+      setEditingArtwork({ pieceId: piece.id, graphicId });
+      setSeamToast(`Placed "${prepared.name}" inside ${piece.name}. Drag to position, Esc when done.`);
+    } catch (error) {
+      setSeamToast(error instanceof Error ? error.message : 'Could not load image file.');
+    }
+  }, [addGraphicLayer, selectPiece]);
+
+  const placeReferenceFileOnCanvas = useCallback(async (file: File, worldPos: { x: number; y: number }) => {
+    try {
+      const prepared = await prepareArtworkFile(file);
+      const maxDim = 260;
+      const aspect = Math.max(0.1, Math.min(10, prepared.naturalWidth / Math.max(1, prepared.naturalHeight)));
+      const width = aspect >= 1 ? maxDim : Math.round(maxDim * aspect);
+      const height = aspect >= 1 ? Math.round(maxDim / aspect) : maxDim;
+      addReferenceImage({
+        name: prepared.name,
+        content: prepared.dataUrl,
+        x: Math.round(worldPos.x),
+        y: Math.round(worldPos.y),
+        width,
+        height,
+        locked: true,
+        opacity: 0.92,
+      });
+      setSeamToast(`Reference photo "${prepared.name}" placed (locked, non-printing).`);
+    } catch (error) {
+      setSeamToast(error instanceof Error ? error.message : 'Could not load reference photo.');
+    }
+  }, [addReferenceImage]);
+
+  const openArtworkPickerForPiece = useCallback((pieceId: string) => {
+    artworkTargetPieceIdRef.current = pieceId;
+    if (artworkFileInputRef.current) {
+      artworkFileInputRef.current.value = '';
+      artworkFileInputRef.current.click();
+    }
+  }, []);
+
+  const copyPieceToClipboard = useCallback((pieceId: string) => {
+    const p = useCloStore.getState().pieces.find((item) => item.id === pieceId);
+    if (!p) return;
+    clipboardPieceRef.current = JSON.parse(JSON.stringify(p));
+    pasteCountRef.current = 0;
+    setHasClipboard(true);
+    setSeamToast(`Copied "${p.name}".`);
+  }, []);
+
+  const cutPieceToClipboard = useCallback((pieceId: string) => {
+    const state = useCloStore.getState();
+    const p = state.pieces.find((item) => item.id === pieceId);
+    if (!p) return;
+    if (state.pieces.length <= 1) {
+      setSeamToast('Keep at least one pattern piece in the design.');
+      return;
+    }
+    clipboardPieceRef.current = JSON.parse(JSON.stringify(p));
+    pasteCountRef.current = 0;
+    setHasClipboard(true);
+    deletePiece(pieceId);
+    setSeamToast(`Cut "${p.name}".`);
+  }, [deletePiece]);
+
+  const pasteFromClipboard = useCallback((atWorld?: { x: number; y: number }) => {
+    const clip = clipboardPieceRef.current;
+    if (!clip) return;
+    pasteCountRef.current += 1;
+    const step = 36 * pasteCountRef.current;
+    const offset = atWorld
+      ? { x: Math.round(atWorld.x - clip.position.x), y: Math.round(atWorld.y - clip.position.y) }
+      : { x: step, y: step };
+    pastePiece(clip, offset);
+    setSeamToast(`Pasted "${clip.name}".`);
+  }, [pastePiece]);
+
+  const findReferenceImageAt = useCallback((wx: number, wy: number): ReferenceImage | null => {
+    for (let i = referenceImages.length - 1; i >= 0; i--) {
+      const ref = referenceImages[i];
+      if (Math.abs(wx - ref.x) <= ref.width / 2 && Math.abs(wy - ref.y) <= ref.height / 2) {
+        return ref;
+      }
+    }
+    return null;
+  }, [referenceImages]);
 
   // Curve tool drag state
   const curveDragRef = useRef<{
@@ -591,10 +790,44 @@ export const PatternCanvas: React.FC = () => {
     // 3. Draw 2D Avatar Silhouette Background (CLO3D feature)
     if (showBodyGuide) drawAvatar2DGuide(ctx, avatar, avatar2D);
 
+    // 3b. Draw non-printing reference photos behind pattern pieces
+    referenceImages.forEach((refImg) => {
+      const img = getCachedImage(refImg.content);
+      const topLeft = worldToScreen(refImg.x - refImg.width / 2, refImg.y - refImg.height / 2);
+      const drawW = refImg.width * viewState.scale;
+      const drawH = refImg.height * viewState.scale;
+      ctx.save();
+      ctx.globalAlpha = refImg.opacity;
+      if (img) {
+        ctx.drawImage(img, topLeft.x, topLeft.y, drawW, drawH);
+      } else {
+        ctx.fillStyle = '#e7e5e4';
+        ctx.fillRect(topLeft.x, topLeft.y, drawW, drawH);
+      }
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = refImg.locked ? '#94a3b8' : '#0d9488';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(topLeft.x, topLeft.y, drawW, drawH);
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+      ctx.beginPath();
+      ctx.roundRect(topLeft.x + 6, topLeft.y + 6, 86, 18, 4);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '600 9px ui-sans-serif, system-ui';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(refImg.locked ? 'REF · LOCKED' : 'REF · UNLOCKED', topLeft.x + 11, topLeft.y + 15);
+      ctx.restore();
+    });
+
     // 4. Draw Pattern Pieces
     pieces.forEach((piece) => {
       if (piece.visible === false) return;
       const isSelected = piece.id === selectedPieceId;
+      const isEditingThisPieceArtwork = activeEditingArtwork?.pieceId === piece.id;
+      const isDropTarget = dropHover?.pieceId === piece.id;
       const pts = piece.points;
       if (pts.length < 3) return;
 
@@ -604,38 +837,98 @@ export const PatternCanvas: React.FC = () => {
         return worldToScreen(piece.position.x + rotated.x, piece.position.y + rotated.y);
       });
 
-      // Fill Polygon (with Bezier curve support)
-      ctx.beginPath();
-      ctx.moveTo(screenPts[0].x, screenPts[0].y);
       const curvatures = piece.edgeCurvatures || {};
-      for (let i = 0; i < screenPts.length; i++) {
-        const nextIdx = (i + 1) % screenPts.length;
-        const curv = curvatures[i];
-        if (curv) {
-          // Compute control point in world space, then to screen
-          const p1 = pts[i];
-          const p2 = pts[nextIdx];
-          const midX = (p1.x + p2.x) / 2 + curv.cpx;
-          const midY = (p1.y + p2.y) / 2 + curv.cpy;
-          const rotCP = rotatePoint(midX, midY, piece.rotation);
-          const cpScreen = worldToScreen(piece.position.x + rotCP.x, piece.position.y + rotCP.y);
-          ctx.quadraticCurveTo(cpScreen.x, cpScreen.y, screenPts[nextIdx].x, screenPts[nextIdx].y);
-        } else {
-          ctx.lineTo(screenPts[nextIdx].x, screenPts[nextIdx].y);
+      const tracePiecePath = () => {
+        ctx.beginPath();
+        ctx.moveTo(screenPts[0].x, screenPts[0].y);
+        for (let i = 0; i < screenPts.length; i++) {
+          const nextIdx = (i + 1) % screenPts.length;
+          const curv = curvatures[i];
+          if (curv) {
+            const p1 = pts[i];
+            const p2 = pts[nextIdx];
+            const midX = (p1.x + p2.x) / 2 + curv.cpx;
+            const midY = (p1.y + p2.y) / 2 + curv.cpy;
+            const rotCP = rotatePoint(midX, midY, piece.rotation);
+            const cpScreen = worldToScreen(piece.position.x + rotCP.x, piece.position.y + rotCP.y);
+            ctx.quadraticCurveTo(cpScreen.x, cpScreen.y, screenPts[nextIdx].x, screenPts[nextIdx].y);
+          } else {
+            ctx.lineTo(screenPts[nextIdx].x, screenPts[nextIdx].y);
+          }
+        }
+        ctx.closePath();
+      };
+
+      const centerScreen = worldToScreen(piece.position.x, piece.position.y);
+
+      // Show faint unclipped ghost of artwork being edited (CorelDRAW PowerClip edit feel)
+      if (isEditingThisPieceArtwork && activeEditingArtwork) {
+        const activeG = piece.graphics?.find((item) => item.id === activeEditingArtwork.graphicId);
+        if (activeG && activeG.type === 'image') {
+          const img = getCachedImage(activeG.content);
+          if (img) {
+            const { width: gw, height: gh } = getGraphicDimensions(activeG);
+            ctx.save();
+            ctx.translate(centerScreen.x, centerScreen.y);
+            ctx.rotate(piece.rotation);
+            ctx.translate(activeG.x * viewState.scale, activeG.y * viewState.scale);
+            ctx.rotate(activeG.rotation);
+            if (activeG.flipX) ctx.scale(-1, 1);
+            ctx.globalAlpha = 0.25;
+            ctx.drawImage(img, (-gw / 2) * viewState.scale, (-gh / 2) * viewState.scale, gw * viewState.scale, gh * viewState.scale);
+            ctx.restore();
+          }
         }
       }
-      ctx.closePath();
 
-      ctx.fillStyle = isSelected
-        ? 'rgba(218, 164, 73, 0.18)'
-        : piece.locked
-        ? 'rgba(100, 116, 139, 0.08)'
-        : '#ffffff';
+      // Fill Polygon (with Bezier curve support)
+      tracePiecePath();
+      if (piece.fillColor) {
+        ctx.fillStyle = piece.fillColor;
+      } else {
+        ctx.fillStyle = isSelected
+          ? 'rgba(218, 164, 73, 0.18)'
+          : piece.locked
+          ? 'rgba(100, 116, 139, 0.08)'
+          : '#ffffff';
+      }
       ctx.fill();
 
-      // Stroke Outline
-      ctx.strokeStyle = isSelected ? '#a86614' : piece.locked ? '#a8a29e' : '#57534e';
-      ctx.lineWidth = isSelected ? 2.5 : 1.5;
+      // Draw PowerClipped artwork layers inside exact curved piece outline
+      if (piece.graphics && piece.graphics.length > 0) {
+        ctx.save();
+        tracePiecePath();
+        ctx.clip();
+        ctx.translate(centerScreen.x, centerScreen.y);
+        ctx.rotate(piece.rotation);
+        piece.graphics.forEach((g) => {
+          ctx.save();
+          ctx.translate(g.x * viewState.scale, g.y * viewState.scale);
+          ctx.rotate(g.rotation);
+          if (g.flipX) ctx.scale(-1, 1);
+          ctx.globalAlpha = g.opacity;
+          if (g.type === 'image') {
+            const img = getCachedImage(g.content);
+            if (img) {
+              const { width: gw, height: gh } = getGraphicDimensions(g);
+              ctx.drawImage(img, (-gw / 2) * viewState.scale, (-gh / 2) * viewState.scale, gw * viewState.scale, gh * viewState.scale);
+            }
+          } else {
+            ctx.font = `bold ${(g.fontSize || 12) * viewState.scale * g.scale}px sans-serif`;
+            ctx.fillStyle = g.color;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(g.content, 0, 0);
+          }
+          ctx.restore();
+        });
+        ctx.restore();
+      }
+
+      // Stroke Outline (cut line)
+      tracePiecePath();
+      ctx.strokeStyle = isDropTarget ? '#0d9488' : isSelected ? '#a86614' : piece.locked ? '#a8a29e' : '#1e293b';
+      ctx.lineWidth = isDropTarget ? 3 : isSelected ? 2.5 : 1.4;
       ctx.lineJoin = 'round';
       ctx.stroke();
 
@@ -669,14 +962,13 @@ export const PatternCanvas: React.FC = () => {
       }
 
       // Cutting instructions are drawn only from recorded metadata, in the panel's local coordinates.
-      const centerScreen = worldToScreen(piece.position.x, piece.position.y);
       ctx.save();
       ctx.translate(centerScreen.x, centerScreen.y);
       ctx.rotate(piece.rotation);
       const cutting = cuttingById.get(piece.id)!;
       if (cutting.cutOutline) {
-        ctx.strokeStyle = '#2563eb';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#ec4899';
+        ctx.lineWidth = 1.15;
         ctx.beginPath();
         cutting.cutOutline.forEach((point, i) => {
           if (i === 0) ctx.moveTo(point.x * viewState.scale, point.y * viewState.scale);
@@ -684,6 +976,13 @@ export const PatternCanvas: React.FC = () => {
         });
         ctx.closePath();
         ctx.stroke();
+      }
+      if (cutting.foldLine) {
+        ctx.strokeStyle = '#9333ea'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(cutting.foldLine.start.x * viewState.scale, cutting.foldLine.start.y * viewState.scale);
+        ctx.lineTo(cutting.foldLine.end.x * viewState.scale, cutting.foldLine.end.y * viewState.scale);
+        ctx.stroke(); ctx.setLineDash([]);
       }
       const markLines = [...(cutting.grainline ? getGrainlineSegments(cutting.grainline) : []), ...cutting.notches];
       ctx.lineWidth = 1.5;
@@ -695,31 +994,22 @@ export const PatternCanvas: React.FC = () => {
         ctx.stroke();
       });
 
-      // Draw Graphic / Artwork Layer (Photoshop-like layer)
-      if (piece.graphics) {
-        piece.graphics.forEach((g) => {
-          ctx.save();
-          ctx.translate(g.x * viewState.scale, g.y * viewState.scale);
-          ctx.rotate(g.rotation);
-          ctx.font = `bold ${(g.fontSize || 12) * viewState.scale * g.scale}px sans-serif`;
-          ctx.fillStyle = g.color;
-          ctx.globalAlpha = g.opacity;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(g.content, 0, 0);
-          ctx.restore();
-        });
-      }
-
       ctx.restore();
 
-      // Piece Label
-      ctx.font = '500 12px ui-sans-serif, system-ui';
-      ctx.fillStyle = isSelected ? '#854d0e' : '#334155';
+      // Piece Label (centered "NAME / n x" production sheet style)
+      const localBounds = getPatternBounds(piece);
+      const localCenter = { x: (localBounds.minX + localBounds.maxX) / 2, y: (localBounds.minY + localBounds.maxY) / 2 };
+      const rotCenter = rotatePoint(localCenter.x, localCenter.y, piece.rotation);
+      const labelCenterScreen = worldToScreen(piece.position.x + rotCenter.x, piece.position.y + rotCenter.y);
+      const labelBounds = getPatternBounds(piece, true);
+      const labelWidth = Math.max(54, labelBounds.width * viewState.scale - 8);
+      const hasDarkBg = isDarkHex(piece.fillColor);
+      const hasArtwork = Boolean(piece.graphics?.some((g) => g.type === 'image'));
+
+      ctx.save();
+      ctx.font = '600 12px ui-sans-serif, system-ui';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      const labelBounds = getPatternBounds(piece, true);
-      const labelWidth = Math.max(50, labelBounds.width * viewState.scale + 12);
       const labelLines: string[] = [];
       let labelLine = '';
       for (const word of piece.name.split(' ')) {
@@ -728,15 +1018,97 @@ export const PatternCanvas: React.FC = () => {
         else labelLine = next;
       }
       labelLines.push(labelLine);
-      const thinPiece = labelBounds.height * viewState.scale < 30;
-      const labelY = thinPiece ? worldToScreen(0, labelBounds.minY).y - 10 - (Math.min(3, labelLines.length) - 1) * 14
-        : centerScreen.y + 48 * viewState.scale;
-      labelLines.slice(0, 3).forEach((line, i) => ctx.fillText(line, centerScreen.x,
-        labelY + i * 14, labelWidth));
-      if (piece.cutting) {
-        ctx.font = '10px ui-sans-serif, system-ui';
-        cutting.labels.forEach((line, i) => ctx.fillText(line, centerScreen.x,
-          labelY + Math.min(3, labelLines.length) * 14 + i * 13, Math.max(100, labelWidth)));
+      const shownLines = labelLines.slice(0, 3);
+      const thinPiece = labelBounds.height * viewState.scale < 34;
+      const qtyLine = piece.cutting
+        ? `${piece.cutting.quantity} x${piece.cutting.onFold ? ' (fold)' : ''}`
+        : null;
+      const totalLabelHeight = shownLines.length * 14 + (qtyLine ? 14 : 0);
+      const startY = thinPiece
+        ? worldToScreen(0, labelBounds.minY).y - 8 - totalLabelHeight
+        : labelCenterScreen.y - totalLabelHeight / 2 + 7;
+
+      const drawCrispText = (txt: string, tx: number, ty: number, maxW: number, font: string) => {
+        ctx.font = font;
+        if ((hasArtwork || hasDarkBg) && !thinPiece) {
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = hasDarkBg ? 'rgba(15, 23, 42, 0.72)' : 'rgba(255, 255, 255, 0.85)';
+          ctx.strokeText(txt, tx, ty, maxW);
+        }
+        ctx.fillStyle = hasDarkBg && !thinPiece ? '#ffffff' : isSelected ? '#854d0e' : '#1e293b';
+        ctx.fillText(txt, tx, ty, maxW);
+      };
+
+      shownLines.forEach((line, i) => {
+        drawCrispText(line, labelCenterScreen.x, startY + i * 14, labelWidth, '600 12px ui-sans-serif, system-ui');
+      });
+      if (qtyLine) {
+        drawCrispText(
+          qtyLine,
+          labelCenterScreen.x,
+          startY + shownLines.length * 14 + 1,
+          Math.max(80, labelWidth),
+          '600 11px ui-sans-serif, system-ui'
+        );
+      }
+      ctx.restore();
+
+      // Edit Artwork handles overlay
+      if (isEditingThisPieceArtwork && activeEditingArtwork) {
+        const activeG = piece.graphics?.find((item) => item.id === activeEditingArtwork.graphicId);
+        if (activeG) {
+          const { width: gw, height: gh } = getGraphicDimensions(activeG);
+          const hw = gw / 2;
+          const hh = gh / 2;
+          const gToScreen = (gx: number, gy: number) => {
+            const gRot = rotatePoint(gx, gy, activeG.rotation);
+            const pLocalX = activeG.x + gRot.x;
+            const pLocalY = activeG.y + gRot.y;
+            const pRot = rotatePoint(pLocalX, pLocalY, piece.rotation);
+            return worldToScreen(piece.position.x + pRot.x, piece.position.y + pRot.y);
+          };
+          const cNW = gToScreen(-hw, -hh);
+          const cNE = gToScreen(hw, -hh);
+          const cSE = gToScreen(hw, hh);
+          const cSW = gToScreen(-hw, hh);
+          const topMid = gToScreen(0, -hh);
+          const rotKnob = gToScreen(0, -hh - 28 / viewState.scale);
+
+          ctx.save();
+          ctx.strokeStyle = '#0d9488';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 3]);
+          ctx.beginPath();
+          ctx.moveTo(cNW.x, cNW.y);
+          ctx.lineTo(cNE.x, cNE.y);
+          ctx.lineTo(cSE.x, cSE.y);
+          ctx.lineTo(cSW.x, cSW.y);
+          ctx.closePath();
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.beginPath();
+          ctx.moveTo(topMid.x, topMid.y);
+          ctx.lineTo(rotKnob.x, rotKnob.y);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(rotKnob.x, rotKnob.y, 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#14b8a6';
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+
+          [cNW, cNE, cSE, cSW].forEach((corner) => {
+            ctx.fillStyle = '#ffffff';
+            ctx.strokeStyle = '#0d9488';
+            ctx.lineWidth = 1.8;
+            ctx.fillRect(corner.x - 5, corner.y - 5, 10, 10);
+            ctx.strokeRect(corner.x - 5, corner.y - 5, 10, 10);
+          });
+          ctx.restore();
+        }
       }
 
       // Edge Segment Dimensions (Metric labels) with curve arc length approximation
@@ -811,7 +1183,7 @@ export const PatternCanvas: React.FC = () => {
       }
 
       // Photoshop-Style Bounding Box & Transform Handles (Select Tool V)
-      if (isSelected && activeTool === 'select' && !piece.locked) {
+      if (isSelected && activeTool === 'select' && !piece.locked && !isEditingThisPieceArtwork) {
         const bounds = getPatternBounds(piece);
         const nw = worldToScreen(
           piece.position.x + rotatePoint(bounds.minX, bounds.minY, piece.rotation).x,
@@ -1271,9 +1643,113 @@ export const PatternCanvas: React.FC = () => {
       });
       ctx.restore();
     }
+
+    // 9. CorelDRAW-style CM Rulers (top and left edges, following pan/zoom)
+    ctx.save();
+    const pxPerCm = PATTERN_UNITS_PER_CM * viewState.scale;
+    const stepCandidates = [1, 2, 5, 10, 20, 50, 100, 200];
+    const majorCm = stepCandidates.find((s) => s * pxPerCm >= 46) || 200;
+    const subDivs = majorCm === 1 ? 2 : majorCm === 2 ? 4 : 5;
+    const minorCm = majorCm / subDivs;
+
+    // Top ruler background
+    ctx.fillStyle = '#f2efe8';
+    ctx.fillRect(RULER_SIZE, 0, Math.max(0, width - RULER_SIZE), RULER_SIZE);
+    // Left ruler background
+    ctx.fillRect(0, RULER_SIZE, RULER_SIZE, Math.max(0, height - RULER_SIZE));
+
+    ctx.strokeStyle = '#a8a29e';
+    ctx.fillStyle = '#57534e';
+    ctx.font = '9px ui-monospace, SFMono-Regular, monospace';
+
+    // Top ruler ticks
+    const minCmX = Math.floor(((RULER_SIZE - viewState.offsetX) / viewState.scale) / PATTERN_UNITS_PER_CM / minorCm) * minorCm;
+    const maxCmX = Math.ceil(((width - viewState.offsetX) / viewState.scale) / PATTERN_UNITS_PER_CM / minorCm) * minorCm;
+    ctx.beginPath();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    for (let cm = minCmX; cm <= maxCmX + 1e-6; cm += minorCm) {
+      const rounded = Math.round(cm * 100) / 100;
+      const sx = rounded * PATTERN_UNITS_PER_CM * viewState.scale + viewState.offsetX;
+      if (sx < RULER_SIZE || sx > width) continue;
+      const isMajor = Math.abs(rounded / majorCm - Math.round(rounded / majorCm)) < 1e-4;
+      const tickH = isMajor ? 10 : 5;
+      ctx.moveTo(sx, RULER_SIZE - tickH);
+      ctx.lineTo(sx, RULER_SIZE);
+      if (isMajor && sx + 2 < width - 16) {
+        ctx.fillText(String(Math.round(rounded)), sx + 3, 3);
+      }
+    }
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Left ruler ticks
+    const minCmY = Math.floor(((RULER_SIZE - viewState.offsetY) / viewState.scale) / PATTERN_UNITS_PER_CM / minorCm) * minorCm;
+    const maxCmY = Math.ceil(((height - viewState.offsetY) / viewState.scale) / PATTERN_UNITS_PER_CM / minorCm) * minorCm;
+    ctx.beginPath();
+    for (let cm = minCmY; cm <= maxCmY + 1e-6; cm += minorCm) {
+      const rounded = Math.round(cm * 100) / 100;
+      const sy = rounded * PATTERN_UNITS_PER_CM * viewState.scale + viewState.offsetY;
+      if (sy < RULER_SIZE || sy > height) continue;
+      const isMajor = Math.abs(rounded / majorCm - Math.round(rounded / majorCm)) < 1e-4;
+      const tickW = isMajor ? 10 : 5;
+      ctx.moveTo(RULER_SIZE - tickW, sy);
+      ctx.lineTo(RULER_SIZE, sy);
+      if (isMajor && sy + 2 < height - 16) {
+        ctx.save();
+        ctx.translate(11, sy + 3);
+        ctx.rotate(-Math.PI / 2);
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(String(Math.round(rounded)), 0, 0);
+        ctx.restore();
+      }
+    }
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Cursor indicator hairlines on rulers
+    if (mouseScreenPos) {
+      ctx.strokeStyle = '#0d9488';
+      ctx.lineWidth = 1.2;
+      if (mouseScreenPos.x >= RULER_SIZE) {
+        ctx.beginPath();
+        ctx.moveTo(mouseScreenPos.x, 0);
+        ctx.lineTo(mouseScreenPos.x, RULER_SIZE);
+        ctx.stroke();
+      }
+      if (mouseScreenPos.y >= RULER_SIZE) {
+        ctx.beginPath();
+        ctx.moveTo(0, mouseScreenPos.y);
+        ctx.lineTo(RULER_SIZE, mouseScreenPos.y);
+        ctx.stroke();
+      }
+    }
+
+    // Ruler border lines
+    ctx.strokeStyle = '#d6d1c7';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(RULER_SIZE, RULER_SIZE);
+    ctx.lineTo(width, RULER_SIZE);
+    ctx.moveTo(RULER_SIZE, RULER_SIZE);
+    ctx.lineTo(RULER_SIZE, height);
+    ctx.stroke();
+
+    // Top-left corner unit badge ("cm")
+    ctx.fillStyle = '#e7e3da';
+    ctx.fillRect(0, 0, RULER_SIZE, RULER_SIZE);
+    ctx.strokeRect(0, 0, RULER_SIZE, RULER_SIZE);
+    ctx.fillStyle = '#57534e';
+    ctx.font = '600 9px ui-sans-serif, system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('cm', RULER_SIZE / 2, RULER_SIZE / 2);
+    ctx.restore();
   }, [
     pieces,
     seams,
+    referenceImages,
     selectedPieceId,
     selectedVertexIndex,
     activeTool,
@@ -1303,6 +1779,10 @@ export const PatternCanvas: React.FC = () => {
     pieceById,
     cuttingById,
     seamScreenPoints,
+    activeEditingArtwork,
+    dropHover,
+    imageTick,
+    getCachedImage,
   ]);
 
   // ==========================================
@@ -1318,7 +1798,8 @@ export const PatternCanvas: React.FC = () => {
 
     isDraggingRef.current = true;
     dragStartRef.current = { x: sx, y: sy };
-    setSeamContextMenu(null); // Dismiss any open context menu
+    setSeamContextMenu(null);
+    setPieceContextMenu(null);
 
     // The modifier for constrained edits is Shift; the hand tool pans.
     if (e.button === 1 || activeTool === 'move') {
@@ -1328,6 +1809,53 @@ export const PatternCanvas: React.FC = () => {
 
     // Left click
     if (e.button === 0) {
+      // 0. Edit Artwork mode interactions (move / scale / rotate clipped artwork)
+      if (activeEditingArtwork) {
+        const piece = pieces.find((p) => p.id === activeEditingArtwork.pieceId);
+        const graphic = piece?.graphics?.find((g) => g.id === activeEditingArtwork.graphicId);
+        if (piece && graphic && !piece.locked) {
+          const gHandle = findPieceGraphicHandle(piece, graphic, world, viewState.scale);
+          const pLocal = unrotateFromPiece(world.x, world.y, piece);
+          if (gHandle) {
+            draggedPieceIdRef.current = piece.id;
+            dragHandleRef.current = gHandle;
+            const { width: gw, height: gh } = getGraphicDimensions(graphic);
+            initialArtworkRef.current = {
+              x: graphic.x,
+              y: graphic.y,
+              scale: graphic.scale,
+              rotation: graphic.rotation,
+              width: gw,
+              height: gh,
+              startDist: Math.max(8, Math.hypot(pLocal.x - graphic.x, pLocal.y - graphic.y)),
+              startAngle: Math.atan2(pLocal.y - graphic.y, pLocal.x - graphic.x),
+            };
+            beginEdit();
+            dragModeRef.current = gHandle === 'rot' ? 'artwork-rotate' : 'artwork-scale';
+            return;
+          }
+          if (isPointInPieceGraphic(piece, graphic, world) || isPointInPiece(world.x, world.y, piece)) {
+            draggedPieceIdRef.current = piece.id;
+            const { width: gw, height: gh } = getGraphicDimensions(graphic);
+            initialArtworkRef.current = {
+              x: graphic.x,
+              y: graphic.y,
+              scale: graphic.scale,
+              rotation: graphic.rotation,
+              width: gw,
+              height: gh,
+              startDist: 1,
+              startAngle: 0,
+            };
+            initialPieceRotationRef.current = piece.rotation;
+            beginEdit();
+            dragModeRef.current = 'artwork-move';
+            return;
+          }
+        }
+        setEditingArtwork(null);
+      }
+
       // 0a. Cut Tool (Slice Piece): Start dragging cut line
       if (activeTool === 'cut') {
         setCutLine({ start: { x: world.x, y: world.y }, end: { x: world.x, y: world.y } });
@@ -1375,8 +1903,12 @@ export const PatternCanvas: React.FC = () => {
                 pendingSeamEdge.pieceId !== edge.pieceId ||
                 pendingSeamEdge.edgeIndex !== edge.edgeIndex
               ) {
-                addSeam(pendingSeamEdge, edge);
-                setSeamToast(`✓ Jahitan berhasil dihubungkan!`);
+                try {
+                  addSeam(pendingSeamEdge, edge);
+                  setSeamToast(`✓ Jahitan berhasil dihubungkan!`);
+                } catch (error) {
+                  setSeamToast(error instanceof Error ? error.message : 'Could not sew these edges.');
+                }
               } else {
                 setPendingSeamEdge(null);
                 setSeamToast(`Pilihan jahitan dibatalkan.`);
@@ -1408,11 +1940,16 @@ export const PatternCanvas: React.FC = () => {
             } else {
               // Create seam with partial params
               if (pendingFreeSewEdge.pieceId !== piece.id || pendingFreeSewEdge.edgeIndex !== hit.edgeIndex) {
-                addSeam(
-                  { pieceId: pendingFreeSewEdge.pieceId, edgeIndex: pendingFreeSewEdge.edgeIndex, paramStart: pendingFreeSewEdge.paramStart, paramEnd: 1 },
-                  { pieceId: piece.id, edgeIndex: hit.edgeIndex, paramStart: 0, paramEnd: hit.param }
-                );
-                setSeamToast(`✓ Free seam connected!`);
+                try {
+                  addSeam(
+                    { pieceId: pendingFreeSewEdge.pieceId, edgeIndex: pendingFreeSewEdge.edgeIndex, paramStart: pendingFreeSewEdge.paramStart, paramEnd: 1 },
+                    { pieceId: piece.id, edgeIndex: hit.edgeIndex, paramStart: 0, paramEnd: hit.param }
+                  );
+                  setSeamToast(`✓ Free seam connected!`);
+                } catch (error) {
+                  setSeamToast(error instanceof Error ? error.message : 'Could not sew these edges.');
+                  return;
+                }
               }
               setPendingFreeSewEdge(null);
             }
@@ -1601,8 +2138,17 @@ export const PatternCanvas: React.FC = () => {
           beginEdit();
         }
       } else {
-        selectPiece(null);
-        dragModeRef.current = 'pan'; // Empty space drag pans canvas
+        const hitRef = findReferenceImageAt(world.x, world.y);
+        if (hitRef && !hitRef.locked && activeTool === 'select') {
+          selectPiece(null);
+          dragModeRef.current = 'ref-move';
+          draggedRefIdRef.current = hitRef.id;
+          initialRefPosRef.current = { x: hitRef.x, y: hitRef.y };
+          beginEdit();
+        } else {
+          selectPiece(null);
+          dragModeRef.current = 'pan'; // Empty space drag pans canvas
+        }
       }
     }
   };
@@ -1720,6 +2266,38 @@ export const PatternCanvas: React.FC = () => {
         offsetY: prev.offsetY + dy,
       }));
       dragStartRef.current = { x: sx, y: sy };
+    } else if (dragModeRef.current === 'artwork-move' && activeEditingArtwork && initialArtworkRef.current) {
+      const localDelta = localPoint(
+        { x: dx / viewState.scale, y: dy / viewState.scale },
+        { x: 0, y: 0 },
+        initialPieceRotationRef.current
+      );
+      updateGraphicLayer(activeEditingArtwork.pieceId, activeEditingArtwork.graphicId, {
+        x: Math.round((initialArtworkRef.current.x + localDelta.x) * 10) / 10,
+        y: Math.round((initialArtworkRef.current.y + localDelta.y) * 10) / 10,
+      });
+    } else if (dragModeRef.current === 'artwork-scale' && activeEditingArtwork && initialArtworkRef.current) {
+      const piece = pieces.find((p) => p.id === activeEditingArtwork.pieceId);
+      if (!piece) return;
+      const pLocal = unrotateFromPiece(world.x, world.y, piece);
+      const dist = Math.max(8, Math.hypot(pLocal.x - initialArtworkRef.current.x, pLocal.y - initialArtworkRef.current.y));
+      const nextScale = Math.max(0.05, Math.min(15, initialArtworkRef.current.scale * (dist / initialArtworkRef.current.startDist)));
+      updateGraphicLayer(activeEditingArtwork.pieceId, activeEditingArtwork.graphicId, {
+        scale: Math.round(nextScale * 1000) / 1000,
+      });
+    } else if (dragModeRef.current === 'artwork-rotate' && activeEditingArtwork && initialArtworkRef.current) {
+      const piece = pieces.find((p) => p.id === activeEditingArtwork.pieceId);
+      if (!piece) return;
+      const pLocal = unrotateFromPiece(world.x, world.y, piece);
+      const curAngle = Math.atan2(pLocal.y - initialArtworkRef.current.y, pLocal.x - initialArtworkRef.current.x);
+      let nextRot = initialArtworkRef.current.rotation + rotationDelta(curAngle, initialArtworkRef.current.startAngle);
+      if (e.shiftKey) nextRot = Math.round(nextRot / (Math.PI / 12)) * (Math.PI / 12);
+      updateGraphicLayer(activeEditingArtwork.pieceId, activeEditingArtwork.graphicId, { rotation: nextRot });
+    } else if (dragModeRef.current === 'ref-move' && draggedRefIdRef.current) {
+      updateReferenceImage(draggedRefIdRef.current, {
+        x: Math.round(initialRefPosRef.current.x + dx / viewState.scale),
+        y: Math.round(initialRefPosRef.current.y + dy / viewState.scale),
+      });
     } else if (dragModeRef.current === 'piece' && draggedPieceIdRef.current) {
       const worldDx = dx / viewState.scale;
       const worldDy = dy / viewState.scale;
@@ -1839,6 +2417,8 @@ export const PatternCanvas: React.FC = () => {
     draggedPieceIdRef.current = null;
     draggedVertexRef.current = null;
     dragHandleRef.current = null;
+    initialArtworkRef.current = null;
+    draggedRefIdRef.current = null;
     endEdit();
   };
 
@@ -1849,6 +2429,8 @@ export const PatternCanvas: React.FC = () => {
     draggedPieceIdRef.current = null;
     draggedVertexRef.current = null;
     dragHandleRef.current = null;
+    initialArtworkRef.current = null;
+    draggedRefIdRef.current = null;
     curveDragRef.current = null;
     setCutLine(null);
   }, [cancelEdit]);
@@ -1860,7 +2442,7 @@ export const PatternCanvas: React.FC = () => {
     e.preventDefault();
     if (pendingSeamEdge) {
       setPendingSeamEdge(null);
-      setSeamToast('Pilihan jahitan dibatalkan.');
+      setSeamToast('Seam selection cancelled.');
       return;
     }
     if (pendingFreeSewEdge) {
@@ -1875,34 +2457,63 @@ export const PatternCanvas: React.FC = () => {
     const sy = e.clientY - rect.top;
     const world = screenToWorld(sx, sy);
 
-    // Check for seam near right-click → show context menu
-    const nearSeam = findSeamNearPoint(sx, sy, 22);
-    if (nearSeam) {
-      setSelectedSeamId(nearSeam);
-      setSeamContextMenu({ x: e.clientX, y: e.clientY, seamId: nearSeam });
-      return;
-    }
-
-    // Fallback: right-click on edge to remove seam
-    for (const piece of pieces) {
-      const edgeHit = findEdgeAt(world.x, world.y, piece, 22);
-      if (edgeHit !== null) {
-        const matchingSeam = seams.find(
-          (s) =>
-            (s.edgeA.pieceId === piece.id && s.edgeA.edgeIndex === edgeHit.edgeIndex) ||
-            (s.edgeB.pieceId === piece.id && s.edgeB.edgeIndex === edgeHit.edgeIndex)
-        );
-        if (matchingSeam) {
-          setSelectedSeamId(matchingSeam.id);
-          setSeamContextMenu({ x: e.clientX, y: e.clientY, seamId: matchingSeam.id });
-          return;
+    // When seams are visible or a sewing tool is active, prioritise seam right-click menu
+    if (showSeams || sewingTool) {
+      const nearSeam = findSeamNearPoint(sx, sy, 22);
+      if (nearSeam) {
+        setPieceContextMenu(null);
+        setSelectedSeamId(nearSeam);
+        setSeamContextMenu({ x: e.clientX, y: e.clientY, seamId: nearSeam });
+        return;
+      }
+      for (const piece of pieces) {
+        const edgeHit = findEdgeAt(world.x, world.y, piece, 18);
+        if (edgeHit !== null) {
+          const matchingSeam = seams.find(
+            (s) =>
+              (s.edgeA.pieceId === piece.id && s.edgeA.edgeIndex === edgeHit.edgeIndex) ||
+              (s.edgeB.pieceId === piece.id && s.edgeB.edgeIndex === edgeHit.edgeIndex)
+          );
+          if (matchingSeam) {
+            setPieceContextMenu(null);
+            setSelectedSeamId(matchingSeam.id);
+            setSeamContextMenu({ x: e.clientX, y: e.clientY, seamId: matchingSeam.id });
+            return;
+          }
         }
       }
     }
+
+    // CorelDRAW-style piece right-click menu
+    for (let i = pieces.length - 1; i >= 0; i--) {
+      if (isPointInPiece(world.x, world.y, pieces[i])) {
+        selectPiece(pieces[i].id);
+        setSeamContextMenu(null);
+        setPieceContextMenu({ x: e.clientX, y: e.clientY, pieceId: pieces[i].id, world });
+        return;
+      }
+    }
+
+    // Reference photo right-click menu
+    const hitRef = findReferenceImageAt(world.x, world.y);
+    if (hitRef) {
+      setSeamContextMenu(null);
+      setPieceContextMenu({ x: e.clientX, y: e.clientY, pieceId: null, refId: hitRef.id, world });
+      return;
+    }
+
+    // Empty canvas right-click menu (Paste)
+    if (clipboardPieceRef.current) {
+      setSeamContextMenu(null);
+      setPieceContextMenu({ x: e.clientX, y: e.clientY, pieceId: null, world });
+      return;
+    }
+
     setSeamContextMenu(null);
+    setPieceContextMenu(null);
   };
 
-  // Double-click: Photoshop-style enter vertex editing mode from select tool
+  // Double-click: edit PowerClip artwork if present, otherwise enter vertex edit mode
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (activeTool !== 'select') return;
     const canvas = canvasRef.current;
@@ -1913,12 +2524,77 @@ export const PatternCanvas: React.FC = () => {
     const world = screenToWorld(sx, sy);
 
     for (let i = pieces.length - 1; i >= 0; i--) {
-      if (isPointInPiece(world.x, world.y, pieces[i])) {
-        selectPiece(pieces[i].id);
+      const piece = pieces[i];
+      if (isPointInPiece(world.x, world.y, piece)) {
+        selectPiece(piece.id);
+        const imageLayers = (piece.graphics || []).filter((g) => g.type === 'image');
+        if (imageLayers.length > 0 && !piece.locked) {
+          const hitGraphic = [...imageLayers].reverse().find((g) => isPointInPieceGraphic(piece, g, world))
+            || imageLayers[imageLayers.length - 1];
+          setEditingArtwork({ pieceId: piece.id, graphicId: hitGraphic.id });
+          return;
+        }
         setActiveTool('vertex');
         return;
       }
     }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const world = screenToWorld(sx, sy);
+    let target: PatternPiece | null = null;
+    for (let i = pieces.length - 1; i >= 0; i--) {
+      if (isPointInPiece(world.x, world.y, pieces[i])) {
+        target = pieces[i];
+        break;
+      }
+    }
+    setDropHover({
+      pieceId: target ? target.id : null,
+      pieceName: target?.name,
+      screenX: sx,
+      screenY: sy,
+    });
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDropHover(null);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDropHover(null);
+    const files = Array.from(e.dataTransfer.files || []);
+    const file = files.find((f) =>
+      /^image\/(png|jpeg|jpg|webp|gif|svg\+xml)$/i.test(f.type) || /\.(png|jpe?g|webp|gif|svg)$/i.test(f.name)
+    );
+    if (!file) {
+      setSeamToast('Drop a PNG, JPG, WebP, or SVG image file.');
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const world = screenToWorld(sx, sy);
+    for (let i = pieces.length - 1; i >= 0; i--) {
+      if (isPointInPiece(world.x, world.y, pieces[i])) {
+        void placeArtworkFileInPiece(file, pieces[i].id, world);
+        return;
+      }
+    }
+    void placeReferenceFileOnCanvas(file, world);
   };
 
   const handleWheel = useCallback((e: WheelEvent) => {
@@ -1971,12 +2647,17 @@ export const PatternCanvas: React.FC = () => {
         return;
       }
 
-      // Escape = return to Select tool / deselect
+      // Escape = exit artwork edit mode / return to Select tool / deselect
       if (e.key === 'Escape') {
         cancelDrag();
         setDrawingPolygonPoints([]);
         setPolygonMousePos(null);
         setSeamContextMenu(null);
+        setPieceContextMenu(null);
+        if (activeEditingArtwork) {
+          setEditingArtwork(null);
+          return;
+        }
         if (activeTool !== 'select') {
           setActiveTool('select');
         } else {
@@ -1985,13 +2666,20 @@ export const PatternCanvas: React.FC = () => {
         return;
       }
 
-      // Delete selected vertex or piece or seam
+      // Delete selected artwork, vertex, piece, or seam
       if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (activeEditingArtwork) {
+          e.preventDefault();
+          removeGraphicLayer(activeEditingArtwork.pieceId, activeEditingArtwork.graphicId);
+          setEditingArtwork(null);
+          setSeamToast('Artwork removed.');
+          return;
+        }
         if (selectedSeamId && (activeTool === 'edit-sew' || activeTool === 'sew' || activeTool === 'free-sew')) {
           e.preventDefault();
           removeSeam(selectedSeamId);
           setSelectedSeamId(null);
-          setSeamToast('✂️ Seam removed.');
+          setSeamToast('Seam removed.');
         } else if (selectedPieceId && selectedVertexIndex !== null) {
           e.preventDefault();
           deleteVertex(selectedPieceId, selectedVertexIndex);
@@ -2001,7 +2689,25 @@ export const PatternCanvas: React.FC = () => {
         }
       }
 
-      // Duplicate: Ctrl+D
+      // Cut / Copy / Paste / Duplicate piece
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        if (selectedPieceId) {
+          e.preventDefault();
+          copyPieceToClipboard(selectedPieceId);
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
+        if (selectedPieceId) {
+          e.preventDefault();
+          cutPieceToClipboard(selectedPieceId);
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (clipboardPieceRef.current) {
+          e.preventDefault();
+          pasteFromClipboard();
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         if (selectedPieceId) duplicatePiece(selectedPieceId);
@@ -2023,12 +2729,20 @@ export const PatternCanvas: React.FC = () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [selectedPieceId, selectedVertexIndex, activeTool, deleteVertex, deletePiece, duplicatePiece, setActiveTool, selectPiece, selectedSeamId, removeSeam, setSelectedSeamId, cancelDrag]);
+  }, [selectedPieceId, selectedVertexIndex, activeTool, deleteVertex, deletePiece, duplicatePiece, setActiveTool, selectPiece, selectedSeamId, removeSeam, setSelectedSeamId, cancelDrag, activeEditingArtwork, removeGraphicLayer, copyPieceToClipboard, cutPieceToClipboard, pasteFromClipboard]);
+
+  const activeProjectName = projects.find((p) => p.id === activeProjectId)?.name || 'Pattern';
+  const editingPiece = activeEditingArtwork ? pieces.find((p) => p.id === activeEditingArtwork.pieceId) : null;
+  const editingGraphic = editingPiece?.graphics?.find((g) => g.id === activeEditingArtwork?.graphicId) || null;
+  const contextPiece = pieceContextMenu?.pieceId ? pieces.find((p) => p.id === pieceContextMenu.pieceId) || null : null;
+  const contextRefImg = pieceContextMenu?.refId ? referenceImages.find((r) => r.id === pieceContextMenu.refId) || null : null;
+
+  const panelClass = 'absolute top-7 right-2 z-20 max-w-[calc(100%-2.5rem)] max-h-[calc(100%-2.5rem)] overflow-y-auto overscroll-contain bg-[#161821] border border-slate-700/80 rounded-2xl shadow-2xl text-xs text-slate-200';
 
   return (
-    <div className="relative w-full h-full bg-[#111317] overflow-hidden flex flex-col select-none">
-      <div className="absolute top-0 left-0 right-0 z-10 border-b border-stone-200 bg-[#f7f5ef]/95 text-stone-600">
-        <div className="px-4 py-3 flex items-center justify-between gap-2">
+    <div className="relative w-full h-full bg-[#111317] overflow-hidden grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] select-none">
+      <div className="z-10 border-b border-stone-200 bg-[#f7f5ef]/95 text-stone-600">
+        <div className="px-4 py-2.5 flex items-center justify-between gap-2">
           <span className="font-semibold text-sm text-stone-800">Pattern editor</span>
           <button onClick={() => setCanvasViewMode('assembled')} className="text-[11px] hover:text-stone-950">Sketch & artwork</button>
         </div>
@@ -2039,18 +2753,25 @@ export const PatternCanvas: React.FC = () => {
             className={`px-2 py-1 rounded ${showDimensions ? 'bg-amber-100 text-amber-900' : 'hover:bg-stone-200'}`}>Sizes</button>
           <button onClick={() => { setShowBodyGuide(!showBodyGuide); updateAvatar2D({ visible: !showBodyGuide }); }}
             aria-pressed={showBodyGuide} className={`px-2 py-1 rounded ${showBodyGuide ? 'bg-amber-100 text-amber-900' : 'hover:bg-stone-200'}`}><User className="w-3 h-3 inline mr-1" />Body guide</button>
-          <button onClick={() => setShowLayersOverlay(!showLayersOverlay)} className="px-2 py-1 rounded hover:bg-stone-200">Pieces</button>
-          <button onClick={() => setShowAvatarControls(!showAvatarControls)} className="px-2 py-1 rounded hover:bg-stone-200">Body size</button>
+          <button onClick={() => setOpenPanel(openPanel === 'pieces' ? null : 'pieces')} aria-expanded={openPanel === 'pieces'}
+            className="px-2 py-1 rounded hover:bg-stone-200">Pieces</button>
+          <button onClick={() => setOpenPanel(openPanel === 'body' ? null : 'body')} aria-expanded={openPanel === 'body'}
+            className="px-2 py-1 rounded hover:bg-stone-200">Body size</button>
+          <button onClick={() => setShowPrintLayout(true)}
+            className="px-2 py-1 rounded bg-teal-800/10 text-teal-900 hover:bg-teal-800/20 font-medium"><Printer className="w-3 h-3 inline mr-1" />Print layout</button>
         </div>
       </div>
-      <div className="absolute bottom-16 left-4 right-4 z-10 pointer-events-none text-[11px] text-stone-600 leading-relaxed bg-[#f7f5ef]/90 rounded-md px-2 py-1">
-        {TOOLS.find((tool) => tool.id === activeTool)?.description}
-        {pendingSeamEdge && <span className="block font-semibold text-amber-800">Now choose the edge to join it to.</span>}
-      </div>
+
+      <div
+        className="relative w-full h-full overflow-hidden"
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
 
       {/* Photoshop-Style Floating Pattern Layers Panel */}
-      {showLayersOverlay && (
-        <div className="absolute top-24 right-4 z-20 w-72 bg-[#161821]/95 backdrop-blur-md border border-slate-700/80 rounded-2xl shadow-2xl p-3.5 text-xs text-slate-200 animate-in fade-in slide-in-from-top-2 duration-150">
+      {openPanel === 'pieces' && (
+        <div role="region" aria-label="Pattern Layers" className={`${panelClass} w-72 p-3.5`}>
           <div className="flex items-center justify-between pb-2 border-b border-slate-800 mb-2">
             <span className="font-bold text-white flex items-center gap-1.5">
               <Layers className="w-3.5 h-3.5 text-blue-400" /> Pattern Layers
@@ -2063,7 +2784,7 @@ export const PatternCanvas: React.FC = () => {
             </button>
           </div>
 
-          <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+          <div className="space-y-1.5 pr-1">
             {pieces.map((p) => {
               const isSelected = p.id === selectedPieceId;
               return (
@@ -2134,14 +2855,15 @@ export const PatternCanvas: React.FC = () => {
       )}
 
       {/* Floating 2D Avatar Body Sizing Overlay */}
-      {showAvatarControls && (
-        <div className="absolute top-24 right-4 z-20 w-80 bg-[#161821]/95 backdrop-blur-md border border-slate-700/80 rounded-2xl shadow-2xl p-4 text-xs text-slate-200 animate-in fade-in slide-in-from-top-2 duration-150 space-y-3">
+      {openPanel === 'body' && (
+        <div role="region" aria-label="2D Avatar Body Measurements" className={`${panelClass} w-80 p-4 space-y-3`}>
           <div className="flex items-center justify-between pb-2 border-b border-slate-800">
             <span className="font-bold text-white flex items-center gap-1.5">
               <User className="w-3.5 h-3.5 text-blue-400" /> 2D Avatar Body Measurements
             </span>
             <button
-              onClick={() => setShowAvatarControls(false)}
+              onClick={() => setOpenPanel(null)}
+              aria-label="Close body measurements"
               className="text-slate-400 hover:text-white text-[11px]"
             >
               ✕
@@ -2232,8 +2954,87 @@ export const PatternCanvas: React.FC = () => {
         </div>
       )}
 
+      {/* Edit Artwork Floating Bar (CorelDRAW PowerClip Edit Contents bar) */}
+      {editingPiece && editingGraphic && (
+        <div
+          role="region"
+          aria-label="Edit artwork controls"
+          className="absolute top-8 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-3rem)] bg-[#141824]/95 text-slate-100 text-xs px-3 py-1.5 rounded-xl border border-teal-500/60 shadow-2xl flex items-center gap-2 flex-wrap backdrop-blur-md"
+        >
+          <span className="font-medium text-teal-300 truncate max-w-[160px]">
+            Edit artwork: {editingPiece.name}
+          </span>
+          <button
+            onClick={() => {
+              const img = getCachedImage(editingGraphic.content);
+              const fitted = fitArtworkToPiece(
+                editingPiece,
+                img?.naturalWidth || editingGraphic.width || 180,
+                img?.naturalHeight || editingGraphic.height || 180
+              );
+              updateGraphicLayer(editingPiece.id, editingGraphic.id, {
+                x: fitted.x,
+                y: fitted.y,
+                width: fitted.width,
+                height: fitted.height,
+                scale: 1,
+                rotation: 0,
+              });
+            }}
+            className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1"
+            title="Fit artwork to piece"
+          >
+            <Maximize className="w-3 h-3" /> Fit
+          </button>
+          <button
+            onClick={() => updateGraphicLayer(editingPiece.id, editingGraphic.id, { flipX: !editingGraphic.flipX })}
+            className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1"
+            title="Flip artwork horizontally"
+          >
+            <FlipHorizontal2 className="w-3 h-3" /> Flip
+          </button>
+          <button
+            onClick={() => {
+              removeGraphicLayer(editingPiece.id, editingGraphic.id);
+              setEditingArtwork(null);
+            }}
+            className="px-2 py-1 rounded-md bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 flex items-center gap-1"
+          >
+            <ImageOff className="w-3 h-3" /> Remove
+          </button>
+          <button
+            onClick={() => setEditingArtwork(null)}
+            className="px-2.5 py-1 rounded-md bg-teal-700 hover:bg-teal-600 text-white font-semibold flex items-center gap-1"
+          >
+            <Check className="w-3 h-3" /> Done
+          </button>
+        </div>
+      )}
+
+      {/* PowerClip / Reference Drop Hover Indicator */}
+      {dropHover && (
+        <div
+          className="absolute z-30 pointer-events-none bg-[#141824]/95 text-slate-100 text-[11px] px-3 py-1.5 rounded-lg border border-teal-400/80 shadow-xl whitespace-nowrap"
+          style={{
+            left: Math.min(Math.max(dropHover.screenX + 14, RULER_SIZE + 8), Math.max(RULER_SIZE + 8, canvasDims.width - 230)),
+            top: Math.min(Math.max(dropHover.screenY + 14, RULER_SIZE + 8), Math.max(RULER_SIZE + 8, canvasDims.height - 40)),
+          }}
+        >
+          {dropHover.pieceName
+            ? `Add to PowerClip frame: ${dropHover.pieceName}`
+            : 'Drop here to place locked reference photo'}
+        </div>
+      )}
+
+      <div className="absolute bottom-16 left-8 right-4 z-10 pointer-events-none text-[11px] text-stone-600 leading-relaxed bg-[#f7f5ef]/90 rounded-md px-2 py-1">
+        {editingPiece
+          ? 'Drag artwork to move, corner handles to scale, top knob to rotate. Press Esc or Done to finish.'
+          : TOOLS.find((tool) => tool.id === activeTool)?.description}
+        {pendingSeamEdge && <span className="block font-semibold text-amber-800">Now choose the edge to join it to.</span>}
+      </div>
+
       {/* Floating Canvas Zoom Controls */}
-      <div className="absolute bottom-4 left-4 z-10 flex items-center gap-1 bg-[#171a23]/90 backdrop-blur-md p-1 rounded-xl border border-slate-700/70 shadow-xl">
+      <div className="absolute bottom-4 left-8 z-10 flex items-center gap-1 bg-[#171a23]/90 backdrop-blur-md p-1 rounded-xl border border-slate-700/70 shadow-xl">
         <button
           onClick={() =>
             setViewState((v) => ({ ...v, scale: Math.min(3.0, v.scale * 1.2) }))
@@ -2329,9 +3130,9 @@ export const PatternCanvas: React.FC = () => {
 
       {/* CLO3D Dynamic Toast / Status Banner */}
       {seamToast && (
-        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 bg-[#141824]/95 text-slate-100 text-xs px-4 py-2 rounded-full border border-blue-500/50 shadow-2xl flex items-center gap-2 backdrop-blur-md animate-in fade-in zoom-in duration-200 pointer-events-none">
-          <Scissors className="w-3.5 h-3.5 text-blue-400" />
-          <span className="font-medium">{seamToast}</span>
+        <div role="status" className="absolute bottom-24 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-3rem)] bg-[#141824]/95 text-slate-100 text-xs px-4 py-2 rounded-full border border-blue-500/50 shadow-2xl flex items-center gap-2 backdrop-blur-md animate-in fade-in zoom-in duration-200 pointer-events-none">
+          <Scissors className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+          <span className="font-medium truncate">{seamToast}</span>
         </div>
       )}
 
@@ -2376,12 +3177,50 @@ export const PatternCanvas: React.FC = () => {
         );
       })()}
 
+      {/* Piece / Reference / Canvas Context Menu (CorelDRAW-style right-click) */}
+      {pieceContextMenu && (
+        <PieceContextMenu
+          x={pieceContextMenu.x}
+          y={pieceContextMenu.y}
+          piece={contextPiece}
+          referenceImage={contextRefImg}
+          canPaste={hasClipboard}
+          canDelete={pieces.length > 1}
+          onClose={() => setPieceContextMenu(null)}
+          onCut={() => contextPiece && cutPieceToClipboard(contextPiece.id)}
+          onCopy={() => contextPiece && copyPieceToClipboard(contextPiece.id)}
+          onPaste={() => pasteFromClipboard(pieceContextMenu.world)}
+          onDuplicate={() => contextPiece && duplicatePiece(contextPiece.id)}
+          onMirrorCopy={() => contextPiece && duplicatePiece(contextPiece.id, true)}
+          onDelete={() => contextPiece && deletePiece(contextPiece.id)}
+          onBringToFront={() => contextPiece && reorderPiece(contextPiece.id, 'front')}
+          onSendToBack={() => contextPiece && reorderPiece(contextPiece.id, 'back')}
+          onHide={() => contextPiece && togglePieceVisibility(contextPiece.id)}
+          onToggleLock={() => contextPiece && togglePieceLock(contextPiece.id)}
+          onPlaceArtwork={() => contextPiece && openArtworkPickerForPiece(contextPiece.id)}
+          onEditArtwork={() => {
+            if (!contextPiece) return;
+            const imgLayer = [...(contextPiece.graphics || [])].reverse().find((g) => g.type === 'image');
+            if (imgLayer) setEditingArtwork({ pieceId: contextPiece.id, graphicId: imgLayer.id });
+          }}
+          onRemoveArtwork={() => {
+            if (!contextPiece?.graphics?.length) return;
+            contextPiece.graphics.forEach((g) => removeGraphicLayer(contextPiece.id, g.id));
+            if (editingArtwork?.pieceId === contextPiece.id) setEditingArtwork(null);
+            setSeamToast(`Removed artwork from ${contextPiece.name}.`);
+          }}
+          onSetFillColor={(hex) => contextPiece && setPieceFillColor(contextPiece.id, hex)}
+          onToggleRefLock={() => contextRefImg && updateReferenceImage(contextRefImg.id, { locked: !contextRefImg.locked })}
+          onDeleteRef={() => contextRefImg && removeReferenceImage(contextRefImg.id)}
+        />
+      )}
+
       <canvas
         ref={canvasRef}
         {...pointerHandlers}
         onDoubleClick={handleDoubleClick}
         onContextMenu={handleContextMenu}
-        className={`w-full h-full block touch-none ${
+        className={`absolute inset-0 w-full h-full block touch-none ${
           activeTool === 'move'
             ? 'cursor-grab'
             : activeTool === 'pen'
@@ -2400,6 +3239,28 @@ export const PatternCanvas: React.FC = () => {
             ? 'cursor-pointer'
             : 'cursor-default'
         }`}
+      />
+      </div>
+
+      <input
+        ref={artworkFileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,.png,.jpg,.jpeg,.webp,.gif,.svg"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          const targetId = artworkTargetPieceIdRef.current;
+          if (file && targetId) {
+            void placeArtworkFileInPiece(file, targetId);
+          }
+        }}
+      />
+
+      <PrintLayoutModal
+        open={showPrintLayout}
+        onClose={() => setShowPrintLayout(false)}
+        pieces={pieces}
+        projectName={activeProjectName}
       />
     </div>
   );

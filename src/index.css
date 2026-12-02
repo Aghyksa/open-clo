@@ -31,11 +31,29 @@ canvas {
 @layer components {
   .account-input { @apply block w-full mt-2 rounded-lg border border-stone-300 bg-white px-3 py-3 text-stone-900 text-sm outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/20; }
   .workspace-icon { @apply p-2.5 rounded-lg text-stone-500 hover:text-teal-800 hover:bg-stone-100 disabled:opacity-40; }
+  .editor-popover {
+    @apply rounded-xl border border-slate-700 bg-[#181b24] py-1.5 text-xs text-slate-200 shadow-2xl;
+    max-width: calc(100vw - 1.5rem);
+    max-height: min(24rem, calc(100dvh - 1.5rem));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  @supports (position-area: block-end span-inline-start) {
+    @media (min-width: 80rem) and (min-height: 30rem) {
+      .editor-popover {
+        position-area: block-end span-inline-start;
+        inset: auto;
+        margin: 0.5rem 0 0;
+        align-self: start;
+        justify-self: end;
+      }
+    }
+  }
 }
 button, select { touch-action: manipulation; }
 button:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid #5eead4; outline-offset: 3px; }
 input, textarea { user-select: text; }
-dialog { max-width: calc(100vw - 28px); overflow-y: auto; }
+dialog { margin: auto; max-width: calc(100vw - 28px); overflow-y: auto; }
 dialog::backdrop { background: rgba(12, 16, 18, .65); backdrop-filter: blur(3px); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }

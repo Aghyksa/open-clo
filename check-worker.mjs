@@ -1,9 +1,10 @@
 // Exercise the production worker with a real thread and transferable message channel.
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { createServer, build as bundleWorker } from 'vite';
+import { build as bundleWorker } from 'vite';
+import { createCheckServer } from './check-vite.mjs';
 
-const server = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' });
+const server = await createCheckServer('silent');
 const presets = await server.ssrLoadModule('/src/utils/patternPresets.ts');
 const pattern = presets.GARMENT_TEMPLATES.find((template) => template.id === 'tshirt').generator();
 const material = presets.FABRIC_PRESETS[0];

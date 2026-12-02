@@ -43,12 +43,19 @@ function table(type, argument) {
   return Buffer.concat([header, argument]);
 }
 
-function curve(open = false) {
+function curve(open = false, compound = false) {
   const points = [[0, 0], [100000, -50000], [200000, -50000], [300000, 0], [300000, -500000], [0, -500000], [0, 0]];
+  const flags = [12, 192, 192, 132, 68, 68, open ? 68 : 72];
+  if (compound) {
+    points.push([50000, -100000], [250000, -100000], [250000, -300000], [50000, -300000], [50000, -100000],
+      [0, -600000], [300000, -600000], [300000, -700000], [0, -700000], [0, -600000],
+      [0, 0], [300000, -500000]);
+    flags.push(12, 68, 68, 68, 72, 12, 68, 68, 68, 72, 0, 64);
+  }
   const data = Buffer.alloc(4 + points.length * 9);
   data.writeUInt16LE(points.length, 0);
   points.forEach(([x, y], i) => { data.writeInt32LE(x, 4 + i * 8); data.writeInt32LE(y, 8 + i * 8); });
-  Buffer.from([12, 192, 192, 132, 68, 68, open ? 68 : 72]).copy(data, 4 + points.length * 8);
+  Buffer.from(flags).copy(data, 4 + points.length * 8);
   return table(3, data);
 }
 
@@ -120,10 +127,10 @@ export function createCdrFixture(options = {}) {
   const vector = [];
   const objects = [];
   let offset = 0;
-  for (const [index, loda] of [curve(options.open), rectangle(options.rounded)].entries()) {
+  for (const [index, loda] of [curve(options.open, options.compound), rectangle(options.rounded)].entries()) {
     const trafo = transform(options.nonfinite);
     const bbox = Buffer.alloc(16);
-    (index === 0 ? [400000, 600000, 900000, 300000] : [400000, 700000, 500000, 300000])
+    (index === 0 ? [400000, 600000, options.compound ? 1100000 : 900000, 300000] : [400000, 700000, 500000, 300000])
       .forEach((value, axis) => bbox.writeInt32LE(value + (options.badBounds && axis === 0 ? 1000 : 0), axis * 4));
     objects.push(list('obj ', [chunk('loda', external(options.bitmapReference ? 0 : 1, loda.length, offset)),
       list('trfl', [chunk('trfd', external(1, trafo.length, offset + loda.length))]),
@@ -136,7 +143,8 @@ export function createCdrFixture(options = {}) {
   version.writeUInt16LE(options.version ?? 2200);
   const masterFlag = Buffer.alloc(4);
   masterFlag.writeUInt32LE(0x10000);
-  const page = list('page', [chunk('flgs', inline(flag)), list('layr', [...objects,
+  const frames = options.powerClip ? [list('obj ', [objects[0].subarray(12), list('clpt', objects), objects[1]]), objects[1]] : objects;
+  const page = list('page', [chunk('flgs', inline(flag)), list('layr', [...frames,
     ...(options.clipResources ? [list('clpt', objects), list('vect', objects)] : [])])]);
   const root = list('CDRN', [chunk('vrsn', inline(version)), list('page', [chunk('flgs', inline(masterFlag))]), page,
     ...(options.twoPages ? [page] : [])]);
@@ -163,6 +171,11 @@ assert.match(result.svg, /M90 70 C95 60 95 50 90 40 L140 40 L140 70 L90 70 Z/);
 assert.match(result.svg, /M90 70 L100 70 L100 30 L90 30 Z/);
 assert.ok(result.warnings.some((warning) => warning.includes('Bitmap')));
 assert.equal(convertCdrToSvg(fixture({ clipResources: true })).outlines, 2, 'clipping and vector resources are excluded');
+const compound = convertCdrToSvg(fixture({ compound: true, powerClip: true }));
+assert.equal(compound.outlines, 3, 'the frame keeps two disjoint outlines, plus the page rectangle');
+assert.match(compound.svg, /M150 70 L150 40 L160 40 L160 70 L150 70 Z/);
+assert.ok(compound.warnings.some((warning) => warning.includes('1 nested compound')));
+assert.ok(compound.warnings.some((warning) => warning.includes('1 open curves')));
 
 const pages = convertCdrToSvg(fixture({ twoPages: true }));
 assert.equal(pages.outlines, 4);
@@ -189,5 +202,5 @@ for (const [options, message] of [
 assert.throws(() => convertCdrToSvg(Buffer.alloc(33 * 1024 * 1024)), /32 MB/);
 assert.throws(() => convertCdrToSvg(fixture().subarray(0, 100)), /ZIP-based/);
 assert.throws(() => convertCdrToSvg(zip([['../unsafe', Buffer.alloc(0)]])), /invalid or duplicate/);
-console.log('CDR import checks passed: original units, Bézier curves, rotated rectangles, page grouping, skipped 794 MB bitmap, and malformed archive limits.');
+console.log('CDR import checks passed: original units, compound curves, PowerClip frames, page grouping, skipped bitmap resources, and archive limits.');
 }

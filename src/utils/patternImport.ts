@@ -6,6 +6,7 @@ export interface PatternImportCandidate {
   name: string;
   points: Point2D[];
   edgeCurvatures?: Record<number, EdgeCurvature>;
+  sourcePosition?: { x: number; y: number };
   widthCm: number;
   heightCm: number;
 }
@@ -394,7 +395,7 @@ export function parsePatternSvg(source: string, overrideWidthMm?: number): Patte
     if (++visited > MAX_ELEMENTS || depth > 64) throw new Error('Expanded SVG document is too complex.');
     const attrs = element.attrs, style = attrs.style || '';
     if (skipTags.has(element.tag)) return;
-    if (attrs['data-export-background'] || attrs['data-calibration']) return;
+    if (attrs['data-export-background'] || attrs['data-calibration'] || attrs['data-cut-outline'] || attrs['data-grainline'] || attrs['data-notch'] || attrs['data-fold-boundary']) return;
     if (element.tag === 'script' || element.tag === 'foreignObject' || element.tag === 'image' || element.tag === 'text' || element.tag === 'style') {
       warn('Text, images, stylesheets, and active SVG content are skipped; only panel outlines are imported.'); return;
     }
@@ -436,7 +437,8 @@ export function parsePatternSvg(source: string, overrideWidthMm?: number): Patte
         const centered = points.map((point, index) => ({ id: `point-${index}`, x: (point.x - centerX) * unitsPerMm, y: (point.y - centerY) * unitsPerMm }));
         if (centered.some((point) => Math.abs(point.x) > 3600 || Math.abs(point.y) > 3600)) throw new Error('A panel exceeds the supported 12-meter size.');
         candidates.push({ id: `svg-panel-${candidates.length + 1}`, name: (attrs['inkscape:label'] || attrs['data-name'] || attrs.id || name || `Panel ${candidates.length + 1}`).slice(0, 120),
-          points: centered, widthCm: (maxX - minX) / 10, heightCm: (maxY - minY) / 10 });
+          points: centered, sourcePosition: { x: centerX * unitsPerMm, y: centerY * unitsPerMm },
+          widthCm: (maxX - minX) / 10, heightCm: (maxY - minY) / 10 });
       } catch (error) { warn((error as Error).message); }
       return;
     }

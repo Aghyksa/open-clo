@@ -33,6 +33,7 @@ export function cutPattern(piece: PatternPiece, seams: SeamConnection[], from: P
   const edgeMap = new Map<string, { pieceId: string; edgeIndex: number }>();
   const originalEdges = new Map(expanded.points.map((p, i) => [`${p.id}:${expanded.points[(i + 1) % expanded.points.length].id}`, i]));
   const notchesByEdge = new Map<number, NonNullable<PatternPiece['cutting']>['notches']>();
+  const fold = new Set(expanded.cutting?.foldEdges);
   for (const notch of expanded.cutting?.notches || []) {
     if (!notchesByEdge.has(notch.edgeIndex)) notchesByEdge.set(notch.edgeIndex, []);
     notchesByEdge.get(notch.edgeIndex)!.push(notch);
@@ -41,13 +42,16 @@ export function cutPattern(piece: PatternPiece, seams: SeamConnection[], from: P
     const id = side ? crypto.randomUUID() : piece.id;
     const curves: NonNullable<PatternPiece['edgeCurvatures']> = {};
     const notches: NonNullable<PatternPiece['cutting']>['notches'] = [];
+    const foldEdges: number[] = [];
     points.slice(0, -1).forEach((p, index) => {
       const key = `${p.id}:${points[index + 1].id}`, original = originalEdges.get(key)!;
       edgeMap.set(key, { pieceId: id, edgeIndex: index });
       if (expanded.edgeCurvatures?.[original]) curves[index] = expanded.edgeCurvatures[original];
+      if (fold.has(original)) foldEdges.push(index);
       for (const notch of notchesByEdge.get(original) || []) notches.push({ ...notch, edgeIndex: index });
     });
-    return { ...piece, id, points, edgeCurvatures: curves, ...(piece.cutting ? { cutting: { ...piece.cutting, notches } } : {}),
+    return { ...piece, id, points, edgeCurvatures: curves, ...(piece.cutting ? { cutting: { ...piece.cutting, notches,
+      ...(piece.cutting.foldEdges ? { foldEdges } : {}) } } : {}),
       name: `${piece.name} ${side ? 'B' : 'A'}`, position: { x: piece.position.x + side * 35, y: piece.position.y + side * 35 } };
   });
   const remap = (edge: SeamEdge) => {

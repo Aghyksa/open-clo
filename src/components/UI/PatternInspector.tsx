@@ -2,8 +2,11 @@ import React from 'react';
 import { useCloStore } from '../../store/useCloStore';
 import { getPatternBounds, getPatternEdgeLength, PATTERN_UNITS_PER_CM } from '../../utils/patternGeometry';
 import { getPieceCuttingGeometry } from '../../utils/cuttingGeometry';
+import { getPanelPlacement } from '../../utils/panelPlacement';
+import { getFoldBoundary } from '../../utils/foldGeometry';
 import type { AvatarConfig, CuttingDetails, PanelRole, PatternPiece } from '../../types/cad';
 import { Layers, Lock, Scissors, Ruler } from 'lucide-react';
+import { BoundarySewDialog } from './BoundarySewDialog';
 
 const detailInput = 'w-full bg-[#1d2029] border border-slate-700 rounded-md px-2 py-2 text-white disabled:opacity-40';
 const panelRoles: [PanelRole, string][] = [['front', 'Front body'], ['back', 'Back body'],
@@ -14,38 +17,131 @@ const resizeGroup = (piece: PatternPiece): 'sleeve' | 'body' | null => piece.rol
     : piece.role === 'front' || piece.role === 'back' ? 'body' : null
   : piece.id.includes('sleeve') ? 'sleeve' : /front|back/.test(piece.id) ? 'body' : null;
 
+function AdjustSizeForm({ piece }: { piece: PatternPiece }) {
+  const adjust = useCloStore((state) => state.adjustPatternSize);
+  const [axis, setAxis] = React.useState<'x' | 'y'>('y');
+  const [position, setPosition] = React.useState<string | null>(null);
+  const [feedback, setFeedback] = React.useState<{ text: string; error?: boolean } | null>(null);
+  const bounds = getPatternBounds(piece, true);
+  const span = (axis === 'y' ? bounds.height : bounds.width) / PATTERN_UNITS_PER_CM;
+  const line = position ?? (span > .02 ? (span / 2).toFixed(2) : String(span / 2));
+  return <form className="mt-3" onSubmit={(event) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    try {
+      const count = adjust({ axis, pieceId: piece.id, lineCm: Number(line), amountCm: Number(data.get('adjustment')), all: data.has('allPanels') });
+      setFeedback({ text: `Adjusted ${count} ${count === 1 ? 'piece' : 'pieces'}.` });
+    } catch (error) {
+      setFeedback({ text: (error as Error).message, error: true });
+    }
+  }}>
+    <fieldset disabled={piece.locked} className="space-y-2">
+      <label className="block">Direction
+        <select className={detailInput} value={axis} onChange={(event) => {
+          setAxis(event.target.value === 'x' ? 'x' : 'y'); setPosition(null); setFeedback(null);
+        }}>
+          <option value="y">Length · horizontal line</option>
+          <option value="x">Width · vertical line</option>
+        </select>
+      </label>
+      <div className="grid grid-cols-2 gap-2">
+        <label>Amount (cm)<input className={detailInput} name="adjustment" type="number" step="any" defaultValue="7" required /></label>
+        <label>From {axis === 'y' ? 'top' : 'left'} (cm)<input className={detailInput} type="number" step="any" min="0"
+          max={span} value={line} onChange={(event) => setPosition(event.target.value)} required /></label>
+      </div>
+      <p className="text-[11px] text-slate-400">Positive adds, negative removes. The line follows the canvas axes and moves the {axis === 'y' ? 'lower' : 'right'} section.</p>
+      <label className="flex items-center gap-2"><input type="checkbox" name="allPanels" className="accent-amber-400" />All unlocked visible pieces crossed by this line</label>
+      <button className="w-full rounded-lg py-2 border border-amber-400 text-amber-300 disabled:opacity-40">Apply adjustment</button>
+      {feedback && <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-red-300' : 'text-emerald-300'}>{feedback.text}</p>}
+    </fieldset>
+  </form>;
+}
+
+function OutlinePointForm({ piece, index }: { piece: PatternPiece; index: number }) {
+  const updatePieceDetails = useCloStore((state) => state.updatePieceDetails);
+  const point = piece.points[index], curve = piece.edgeCurvatures?.[index];
+  const [curved, setCurved] = React.useState(Boolean(curve));
+  const [error, setError] = React.useState<string | null>(null);
+  const apply = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault(); setError(null);
+    const data = new FormData(event.currentTarget);
+    const units = (name: string) => Number(data.get(name)) * PATTERN_UNITS_PER_CM;
+    const points = piece.points.map((value, at) => at === index ? { ...value, x: units('pointX'), y: units('pointY') } : value);
+    const curves = { ...piece.edgeCurvatures };
+    if (curved) curves[index] = { cpx: units('curveX'), cpy: units('curveY') };
+    else delete curves[index];
+    try { updatePieceDetails(piece.id, { points, edgeCurvatures: curves }); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : 'Could not update this point.'); }
+  };
+  return <form onSubmit={apply} className="mt-3 space-y-3" aria-label="Edit outline point">
+    <fieldset disabled={piece.locked} className="space-y-3">
+      <p className="text-[11px] text-slate-400 leading-relaxed">Coordinates follow this panel before layout rotation. X goes right; Y goes down. One apply updates the point and its following edge in one undo step.</p>
+      <div className="grid grid-cols-2 gap-2">
+        <label className="block space-y-1.5">Point X (cm)<input name="pointX" type="number" required min={-600} max={600} step="any"
+          defaultValue={point.x / PATTERN_UNITS_PER_CM} className={detailInput} /></label>
+        <label className="block space-y-1.5">Point Y (cm)<input name="pointY" type="number" required min={-600} max={600} step="any"
+          defaultValue={point.y / PATTERN_UNITS_PER_CM} className={detailInput} /></label>
+      </div>
+      <label className="flex gap-2 items-center"><input type="checkbox" checked={curved} onChange={(event) => setCurved(event.currentTarget.checked)}
+        className="accent-amber-400" />Curve the following edge</label>
+      {curved && <>
+        <p className="text-[11px] text-slate-400 leading-relaxed">Set the curve control point relative to the midpoint between this point and the next. Zero on both axes makes a straight edge.</p>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="block space-y-1.5">Curve X (cm)<input name="curveX" type="number" required min={-600} max={600} step="any"
+            defaultValue={(curve?.cpx ?? 0) / PATTERN_UNITS_PER_CM} className={detailInput} /></label>
+          <label className="block space-y-1.5">Curve Y (cm)<input name="curveY" type="number" required min={-600} max={600} step="any"
+            defaultValue={(curve?.cpy ?? 0) / PATTERN_UNITS_PER_CM} className={detailInput} /></label>
+        </div>
+      </>}
+      <p className="text-[11px] text-slate-400">Edge {index + 1} → {(index + 1) % piece.points.length + 1}: {getPatternEdgeLength(piece, index).toFixed(2)} cm</p>
+      <button type="submit" className="w-full rounded-lg py-2.5 bg-amber-300 text-slate-950 font-semibold hover:bg-amber-200 disabled:opacity-40">Apply point &amp; curve</button>
+    </fieldset>
+    {error && <p role="alert" className="text-red-300 text-[11px]">{error}</p>}
+  </form>;
+}
+
 const PieceDetailsForm: React.FC<{ piece: PatternPiece; avatar: AvatarConfig }> = ({ piece, avatar }) => {
   const { updatePieceDetails, setActiveTool } = useCloStore();
   const [withCutting, setWithCutting] = React.useState(Boolean(piece.cutting));
+  const [onFold, setOnFold] = React.useState(Boolean(piece.cutting?.onFold));
   const [notches, setNotches] = React.useState(() => (piece.cutting?.notches || []).map((notch, key) => ({ ...notch, key })));
   const nextNotch = React.useRef(notches.length);
   const [error, setError] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState(false);
   const cutting = getPieceCuttingGeometry(piece);
-  const apply = async (event: React.FormEvent<HTMLFormElement>) => {
+  const apply = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     const name = String(data.get('pieceName') || '').trim();
     if (!name) { setError('Enter a piece name.'); return; }
     const role = (data.get('panelRole') || undefined) as PanelRole | undefined;
+    let foldEdges: number[] | undefined;
+    if (withCutting && onFold) {
+      const start = Number(data.get('foldStartEdge')) - 1, end = Number(data.get('foldEndEdge')) - 1, count = piece.points.length;
+      if (![start, end].every((edge) => Number.isInteger(edge) && edge >= 0 && edge < count)) { setError('Choose valid start and end fold edges.'); return; }
+      foldEdges = Array.from({ length: (end - start + count) % count + 1 }, (_, i) => (start + i) % count);
+    }
     const details: CuttingDetails | undefined = withCutting ? {
-      quantity: Number(data.get('quantity')), onFold: data.get('onFold') === 'on',
+      quantity: Number(data.get('quantity')), onFold, ...(onFold ? { foldEdges } : {}),
       grainlineAngle: Number(data.get('grainlineAngle')), seamAllowanceMm: Number(data.get('seamAllowanceMm')),
       notches: notches.map((notch) => ({ edgeIndex: Number(data.get(`notchEdge${notch.key}`)) - 1,
         param: Number(data.get(`notchPosition${notch.key}`)) / 100,
         count: Number(data.get(`notchCount${notch.key}`)) as 1 | 2 })),
     } : undefined;
-    setBusy(true); setError(null);
+    setError(null);
     try {
+      if (details?.onFold) {
+        const fold = getFoldBoundary({ ...piece, cutting: details });
+        if (fold.error) throw new Error(fold.error);
+      }
       const placement = !role || role === 'other' || role === piece.role ? piece.placement
-        : (await import('../../utils/panelPlacement')).getPanelPlacement(piece, role, avatar);
+        : getPanelPlacement(piece, role, avatar);
       updatePieceDetails(piece.id, { name, role, cutting: details, placement });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not update this piece.');
-    } finally { setBusy(false); }
+    }
   };
   return <form onSubmit={apply} className="space-y-3 mt-3">
-    <fieldset disabled={piece.locked || busy} className="space-y-3">
+    <fieldset disabled={piece.locked} className="space-y-3">
       <label className="block space-y-1.5">Piece name
         <input name="pieceName" required maxLength={120} defaultValue={piece.name} className={detailInput} />
       </label>
@@ -70,13 +166,24 @@ const PieceDetailsForm: React.FC<{ piece: PatternPiece; avatar: AvatarConfig }> 
           </label>
         </div>
         <label className="flex items-center gap-2">
-          <input name="onFold" type="checkbox" defaultChecked={piece.cutting?.onFold} className="accent-amber-400" />Cut on fold
+          <input name="onFold" type="checkbox" checked={onFold} onChange={(event) => setOnFold(event.currentTarget.checked)} className="accent-amber-400" />Cut on fold
         </label>
+        {onFold && <div className="rounded-lg border border-purple-400/40 p-2 space-y-2">
+          <p className="text-[11px] text-slate-400 leading-relaxed">Choose the full straight boundary that sits on the fabric fold. Follow edge numbers forward, wrapping after the last edge.</p>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block space-y-1.5">Fold start edge<input name="foldStartEdge" type="number" min={1} max={piece.points.length} step={1} required
+              defaultValue={piece.cutting?.foldEdges?.length ? piece.cutting.foldEdges[0] + 1 : ''} className={detailInput} /></label>
+            <label className="block space-y-1.5">Fold end edge<input name="foldEndEdge" type="number" min={1} max={piece.points.length} step={1} required
+              defaultValue={piece.cutting?.foldEdges?.length ? piece.cutting.foldEdges.at(-1)! + 1 : ''} className={detailInput} /></label>
+          </div>
+          <button type="button" onClick={() => setActiveTool('measure')} className="text-amber-300 hover:text-amber-200">Show fold edge numbers</button>
+          <p className="text-[11px] text-purple-200">The purple fold line gets 0 mm allowance. Other edges keep the allowance above.</p>
+        </div>}
         <label className="block space-y-1.5">Grainline angle (°)
           <input name="grainlineAngle" type="number" min={-360} max={360} step={1} required defaultValue={piece.cutting?.grainlineAngle ?? 0} className={detailInput} />
           <span className="block text-[11px] text-slate-400">0° = panel vertical. 90° = clockwise to the right.</span>
         </label>
-        <p className="text-[11px] text-slate-400 leading-relaxed">Check that your original outline is the sewing line before adding allowance. An outer blue cut line is generated only for straight convex panels. Curves, concave shapes and fold pieces keep the allowance as a recorded value.</p>
+        <p className="text-[11px] text-slate-400 leading-relaxed">Check that your original outline is the sewing line before adding allowance. The blue line adds allowance around the panel, with no allowance across a specified straight fold. Outlines marked recorded only need review.</p>
         {piece.cutting && <p className="text-[11px] text-amber-200 leading-relaxed">Current outline: {cutting.allowanceMessage}.</p>}
         <div className="flex items-center justify-between">
           <h4 className="font-semibold text-white">Notch registration</h4>
@@ -106,7 +213,7 @@ const PieceDetailsForm: React.FC<{ piece: PatternPiece; avatar: AvatarConfig }> 
           className="w-full border border-slate-700 rounded-md px-3 py-2 hover:bg-slate-800 disabled:opacity-40">Add notch</button>
       </fieldset>
       <button type="submit" className="w-full rounded-lg py-2.5 bg-amber-300 text-slate-950 font-semibold hover:bg-amber-200 disabled:opacity-40">
-        {busy ? 'Applying…' : 'Apply piece details'}
+        Apply piece details
       </button>
     </fieldset>
     {error && <p role="alert" className="text-red-300 text-[11px] leading-relaxed">{error}</p>}
@@ -114,9 +221,12 @@ const PieceDetailsForm: React.FC<{ piece: PatternPiece; avatar: AvatarConfig }> 
 };
 
 export const PatternInspector: React.FC = () => {
-  const { pieces, seams, selectedPieceId, selectPiece, scalePieces, activeTool, setActiveTool,
-    avatar, setAvatarMeasurement, arrangePieces } = useCloStore();
+  const { pieces, seams, selectedPieceId, selectedVertexIndex, selectPiece, selectVertex, scalePieces, activeTool, setActiveTool,
+    avatar, setAvatarMeasurement, arrangePieces, rotatePieceOrientation } = useCloStore();
+  const [boundarySew, setBoundarySew] = React.useState(false);
+  const [sewingMessage, setSewingMessage] = React.useState<string | null>(null);
   const selected = pieces.find((piece) => piece.id === selectedPieceId);
+  const pointIndex = selected && selectedVertexIndex !== null && selected.points[selectedVertexIndex] ? selectedVertexIndex : 0;
   const bounds = selected ? getPatternBounds(selected) : null;
   const group = selected ? resizeGroup(selected) : null;
   const matching = group ? pieces.filter((piece) => resizeGroup(piece) === group).map((piece) => piece.id) : [];
@@ -178,9 +288,30 @@ export const PatternInspector: React.FC = () => {
               <button type="submit" disabled={selected.locked}
                 className="w-full rounded-lg py-2.5 bg-amber-300 text-slate-950 font-semibold hover:bg-amber-200 disabled:opacity-40">Apply size</button>
             </form>
+            <details className="border-t border-slate-800 mt-4 pt-3">
+              <summary className="cursor-pointer text-slate-300">Lengthen or shorten</summary>
+              <AdjustSizeForm key={selected.id} piece={selected} />
+            </details>
             <div className="flex gap-2 mt-3">
               <button onClick={() => setActiveTool('vertex')} className="flex-1 py-2 border border-slate-700 rounded-md hover:bg-slate-800">Edit points</button>
               <button onClick={() => setActiveTool('curve')} className="flex-1 py-2 border border-slate-700 rounded-md hover:bg-slate-800">Bend an edge</button>
+            </div>
+            <details className="border-t border-slate-800 mt-4 pt-3" open={activeTool === 'vertex' || activeTool === 'curve'}>
+              <summary className="cursor-pointer text-slate-300">Point &amp; curve precision</summary>
+              <label className="block space-y-1.5 mt-3">Outline point
+                <select value={pointIndex} disabled={selected.locked} className={detailInput} onChange={(event) => {
+                  setActiveTool('vertex'); selectVertex(Number(event.currentTarget.value));
+                }}>{selected.points.map((point, index) => <option key={point.id} value={index}>Point {index + 1}</option>)}</select>
+              </label>
+              <OutlinePointForm key={`${selected.id}:${pointIndex}:${selected.points[pointIndex].x}:${selected.points[pointIndex].y}:${JSON.stringify(selected.edgeCurvatures?.[pointIndex])}`}
+                piece={selected} index={pointIndex} />
+            </details>
+            <p className="text-[11px] text-slate-400 mt-3 mb-2">Turn panel outline for correct 3D placement.</p>
+            <div className="flex gap-2">
+              <button disabled={selected.locked} onClick={() => rotatePieceOrientation(selected.id, -90)}
+                className="flex-1 py-2 border border-slate-700 rounded-md hover:bg-slate-800 disabled:opacity-40">Turn left 90°</button>
+              <button disabled={selected.locked} onClick={() => rotatePieceOrientation(selected.id, 90)}
+                className="flex-1 py-2 border border-slate-700 rounded-md hover:bg-slate-800 disabled:opacity-40">Turn right 90°</button>
             </div>
             <details className="border-t border-slate-800 mt-4 pt-3">
               <summary className="cursor-pointer text-slate-300">Piece details &amp; cutting</summary>
@@ -199,7 +330,10 @@ export const PatternInspector: React.FC = () => {
         <section className="border-t border-slate-800 pt-4">
           <div className="flex justify-between items-center mb-2"><h3 className="text-white font-semibold flex gap-2 items-center"><Scissors className="w-4 h-4" /> Sewing</h3>
             <span className="text-slate-500">{seams.length} connections</span></div>
-          <p className="text-[11px] text-slate-400 leading-relaxed">Templates come sewn. Use Sew to connect two edges, or Edit seams to inspect a connection.</p>
+          <p className="text-[11px] text-slate-400 leading-relaxed">Templates come sewn. Imported outlines may contain many short edges; Sew a boundary joins the whole continuous range in one step.</p>
+          <button disabled={!pieces.some((piece) => !piece.locked)} onClick={() => { setBoundarySew(true); setSewingMessage(null); }}
+            className="w-full mt-3 py-2.5 border border-amber-400/50 text-amber-200 rounded-lg hover:bg-amber-400/10 disabled:opacity-40">Sew a boundary</button>
+          {sewingMessage && <p role="status" className="mt-2 text-[11px] text-emerald-300">{sewingMessage}</p>}
           <div className="flex gap-2 mt-3">
             <button onClick={() => setActiveTool('sew')} className="flex-1 py-2 border border-slate-700 rounded-md hover:bg-slate-800">Sew</button>
             <button onClick={() => setActiveTool('edit-sew')} className="flex-1 py-2 border border-slate-700 rounded-md hover:bg-slate-800">Edit seams</button>
@@ -223,6 +357,7 @@ export const PatternInspector: React.FC = () => {
           </div>
         </details>
       </div>
+      {boundarySew && <BoundarySewDialog onClose={() => setBoundarySew(false)} onSewn={(count) => setSewingMessage(`Boundary sewn with ${count} matching segments. Undo removes the whole boundary.`)} />}
     </aside>
   );
 };

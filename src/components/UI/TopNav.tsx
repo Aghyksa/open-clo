@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useCloStore } from '../../store/useCloStore';
-import { exportPatternsToSvg, GARMENT_TEMPLATES, FABRIC_PRESETS } from '../../utils/patternPresets';
+import { exportPatternsToSvg, GARMENT_TEMPLATES, FABRIC_PRESETS, FASHION_COLOR_PALETTES } from '../../utils/patternPresets';
+import { downloadFile } from '../../utils/download';
+import { PatternDraftDialog } from './PatternDraftDialog';
 import {
   Shirt,
   Download,
@@ -37,44 +39,22 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
     isSaved,
   } = useCloStore();
 
-  const [exportOpen, setExportOpen] = useState(false);
+  const [showDraft, setShowDraft] = useState(false);
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
-  const [fabricOpen, setFabricOpen] = useState(false);
 
   const handleExportSvg = () => {
-    const svgData = exportPatternsToSvg(pieces);
-    const blob = new Blob([svgData], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `openclo-pattern-${Date.now()}.svg`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-
+    downloadFile(exportPatternsToSvg(pieces), `openclo-pattern-${Date.now()}.svg`, 'image/svg+xml;charset=utf-8');
     setDownloadSuccess('2D SVG Pattern Downloaded');
     setTimeout(() => setDownloadSuccess(null), 3000);
-    setExportOpen(false);
   };
 
   const handleExportJson = () => {
     const state = useCloStore.getState();
     const project = state.projects.find((item) => item.id === state.activeProjectId);
-    const data = JSON.stringify({ ...project, schemaVersion: 1 }, null, 2);
-    const blob = new Blob([data], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `openclo-project-${Date.now()}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-
+    if (!project) return;
+    downloadFile(JSON.stringify({ ...project, schemaVersion: 1 }, null, 2), `openclo-project-${Date.now()}.json`);
     setDownloadSuccess('CAD Project JSON Exported');
     setTimeout(() => setDownloadSuccess(null), 3000);
-    setExportOpen(false);
   };
 
   return (
@@ -145,7 +125,7 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
       {/* Right: Projects, Template, Fabric, Color, Save, Export */}
       <div className="flex flex-wrap items-center gap-2 relative w-full min-w-0 xl:w-auto">
         {downloadSuccess && (
-          <div className="hidden lg:flex items-center gap-1.5 text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-md">
+          <div role="status" className="hidden lg:flex items-center gap-1.5 text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-md">
             <Check className="w-3.5 h-3.5" /> {downloadSuccess}
           </div>
         )}
@@ -160,6 +140,11 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
         </button>
 
         <button onClick={onOpenHelp} aria-label="Open user guide" className="p-2 text-slate-400 hover:text-white"><HelpCircle size={18} /></button>
+        <button type="button" onClick={() => setShowDraft(true)}
+          className="whitespace-nowrap rounded-lg border border-slate-700/60 bg-[#1a1d26] px-2 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700/60">
+          Draft block
+        </button>
+        {showDraft && <PatternDraftDialog onClose={() => setShowDraft(false)} />}
         {/* Garment Template Select */}
         <select
           value={activeTemplateId}
@@ -167,7 +152,7 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
           className="bg-[#1a1d26] text-slate-200 text-xs px-2.5 py-1.5 rounded-lg border border-slate-700/80 focus:outline-none focus:border-blue-500 font-medium cursor-pointer min-w-[140px] sm:min-w-0 max-w-[240px] basis-[140px] sm:basis-auto flex-1 sm:flex-none order-1 sm:order-none"
           title="Switch Garment Template"
         >
-          {activeTemplateId === 'custom-pattern' && <option value="custom-pattern">Imported pattern</option>}
+          {activeTemplateId === 'custom-pattern' && <option value="custom-pattern">Custom pattern</option>}
           {GARMENT_TEMPLATES.map((tmpl) => (
             <option key={tmpl.id} value={tmpl.id}>
               {tmpl.icon} {tmpl.name}
@@ -176,9 +161,9 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
         </select>
 
         {/* Fabric / Material Picker */}
-        <div className="relative">
+        <div>
           <button
-            onClick={() => setFabricOpen(!fabricOpen)}
+            type="button" popoverTarget="editor-fabric"
             className="flex items-center gap-1 bg-[#1a1d26] hover:bg-slate-700/60 text-slate-300 hover:text-white text-xs font-medium px-2 py-1.5 rounded-lg border border-slate-700/60 transition-colors"
             title={`Fabric: ${currentMaterial.name}`} aria-label="Choose fabric and color"
           >
@@ -186,55 +171,51 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
             <ChevronDown className="w-3 h-3" />
           </button>
 
-          {fabricOpen && (
-            <div className="absolute right-0 mt-2 w-72 bg-[#181b24] border border-slate-700 rounded-xl shadow-2xl py-1.5 z-50 text-xs max-h-80 overflow-y-auto">
-              <div className="px-3 py-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                Fabric Material
+          <div id="editor-fabric" popover="auto" role="region" aria-label="Fabric and color" className="editor-popover w-72">
+            <div className="px-3 pb-3 border-b border-slate-700/60 mb-1">
+              <p className="py-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">Garment color</p>
+              <div className="grid grid-cols-4 gap-1.5">
+                {FASHION_COLOR_PALETTES.map((swatch) => <button key={swatch.id} type="button"
+                  aria-label={`Color ${swatch.name}`} title={swatch.name} aria-pressed={customColor.toLowerCase() === swatch.hex.toLowerCase()}
+                  onClick={() => setCustomColor(swatch.hex)}
+                  className="h-11 rounded-lg border-2 border-transparent aria-pressed:border-amber-300 focus-visible:outline-2 focus-visible:outline-amber-300"
+                  style={{ backgroundColor: swatch.hex }} />)}
               </div>
-              {FABRIC_PRESETS.map((fab) => (
-                <button
-                  key={fab.id}
-                  onClick={() => {
-                    setMaterial(fab);
-                    setFabricOpen(false);
-                  }}
-                  className={`w-full text-left px-3 py-2 flex items-center gap-3 transition-colors ${
-                    currentMaterial.id === fab.id
-                      ? 'bg-blue-600/20 text-blue-300'
-                      : 'hover:bg-blue-600/10 hover:text-blue-300 text-slate-200'
-                  }`}
-                >
-                  <span
-                    className="w-5 h-5 rounded border border-white/20 shrink-0"
-                    style={{ backgroundColor: fab.color }}
-                  />
-                  <div className="flex-1 min-w-0">
-                    <div className="font-medium">{fab.name}</div>
-                    <div className="text-[10px] text-slate-400 truncate">
-                      {fab.category} • {fab.density}gsm • {fab.stretchStiffness > .8 ? 'Firm' : fab.stretchStiffness > .5 ? 'Flexible' : 'Soft'}
-                    </div>
-                  </div>
-                  {currentMaterial.id === fab.id && <Check className="w-3.5 h-3.5 text-blue-400" />}
-                </button>
-              ))}
-
-              <div className="px-3 pt-3 pb-2 border-t border-slate-700/60 mt-1">
-                <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
-                  Custom Color
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={customColor}
-                    onChange={(e) => setCustomColor(e.target.value)}
-                    className="w-8 h-8 rounded border border-slate-600 cursor-pointer bg-transparent"
-                    title="Pick custom garment color"
-                  />
-                  <span className="text-slate-300 font-mono text-[11px]">{customColor}</span>
-                </div>
+              <div className="flex items-center gap-2 mt-3">
+                <input type="color" value={customColor} onChange={(e) => setCustomColor(e.target.value)}
+                  className="w-8 h-8 rounded border border-slate-600 cursor-pointer bg-transparent" aria-label="Pick custom garment color" />
+                <span className="text-slate-300 font-mono text-[11px]">{customColor}</span>
               </div>
             </div>
-          )}
+            <div className="px-3 py-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+              Fabric Material
+            </div>
+            {FABRIC_PRESETS.map((fab) => (
+              <button
+                key={fab.id}
+                type="button" popoverTarget="editor-fabric" popoverTargetAction="hide"
+                aria-pressed={currentMaterial.id === fab.id} onClick={() => setMaterial(fab)}
+                className={`w-full text-left px-3 py-2 flex items-center gap-3 transition-colors ${
+                  currentMaterial.id === fab.id
+                    ? 'bg-blue-600/20 text-blue-300'
+                    : 'hover:bg-blue-600/10 hover:text-blue-300 text-slate-200'
+                }`}
+              >
+                <span
+                  className="w-5 h-5 rounded border border-white/20 shrink-0"
+                  style={{ backgroundColor: fab.color }}
+                />
+                <div className="flex-1 min-w-0">
+                  <div className="font-medium">{fab.name}</div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    {fab.category} • {fab.density}gsm • {fab.stretchStiffness > .8 ? 'Firm' : fab.stretchStiffness > .5 ? 'Flexible' : 'Soft'}
+                  </div>
+                </div>
+                {currentMaterial.id === fab.id && <Check className="w-3.5 h-3.5 text-blue-400" />}
+              </button>
+            ))}
+
+          </div>
         </div>
 
         {/* Save Button */}
@@ -251,9 +232,9 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
         </button>
 
         {/* Export Button */}
-        <div className="relative order-2 sm:order-none">
+        <div className="order-2 sm:order-none">
           <button
-            onClick={() => setExportOpen(!exportOpen)}
+            type="button" popoverTarget="editor-export"
             className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold px-3 py-1.5 rounded-lg shadow-md transition-colors"
           >
             <Download className="w-3.5 h-3.5" />
@@ -261,32 +242,32 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
             <ChevronDown className="w-3.5 h-3.5" />
           </button>
 
-          {exportOpen && (
-            <div className="absolute right-0 mt-2 w-56 bg-[#181b24] border border-slate-700 rounded-xl shadow-2xl py-1.5 z-50 text-xs">
-              <div className="px-3 py-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                Production Export
-              </div>
-              <button
-                onClick={handleExportSvg}
-                className="w-full text-left px-3 py-2 hover:bg-blue-600/20 hover:text-blue-400 text-slate-200 flex flex-col"
-              >
-                <span className="font-medium">2D Pattern (.SVG)</span>
-                <span className="text-[10px] text-slate-400">
-                  Full-size outlines, cutting notes & 100 mm check square
-                </span>
-              </button>
-
-              <button
-                onClick={handleExportJson}
-                className="w-full text-left px-3 py-2 hover:bg-blue-600/20 hover:text-blue-400 text-slate-200 flex flex-col"
-              >
-                <span className="font-medium">Project File (.JSON)</span>
-                <span className="text-[10px] text-slate-400">
-                  Pattern, seams, fabric, colors and artwork
-                </span>
-              </button>
+          <div id="editor-export" popover="auto" role="region" aria-label="Export your design" className="editor-popover w-56">
+            <div className="px-3 py-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+              Export your design
             </div>
-          )}
+            <button
+              type="button" popoverTarget="editor-export" popoverTargetAction="hide"
+              onClick={handleExportSvg}
+              className="w-full text-left px-3 py-2 hover:bg-blue-600/20 hover:text-blue-400 text-slate-200 flex flex-col"
+            >
+              <span className="font-medium">2D Pattern (.SVG)</span>
+              <span className="text-[10px] text-slate-400">
+                Full-size outlines, cutting notes & 100 mm check square
+              </span>
+            </button>
+
+            <button
+              type="button" popoverTarget="editor-export" popoverTargetAction="hide"
+              onClick={handleExportJson}
+              className="w-full text-left px-3 py-2 hover:bg-blue-600/20 hover:text-blue-400 text-slate-200 flex flex-col"
+            >
+              <span className="font-medium">Project File (.JSON)</span>
+              <span className="text-[10px] text-slate-400">
+                Pattern, seams, fabric, colors and artwork
+              </span>
+            </button>
+          </div>
         </div>
 
         <a
