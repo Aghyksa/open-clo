@@ -10,7 +10,7 @@ WORKDIR /app
 ENV NODE_ENV=production PORT=3001 DATABASE_PATH=/data/openclo.sqlite
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/dist-server ./dist-server
-COPY --chown=node:node server/app.mjs server/main.mjs server/cdrImport.mjs server/cdrWorker.mjs ./server/
+COPY --chown=node:node server/app.mjs server/artworkAssets.mjs server/main.mjs server/cdrImport.mjs server/cdrWorker.mjs ./server/
 RUN mkdir /data && chown node:node /data
 USER node
 VOLUME /data

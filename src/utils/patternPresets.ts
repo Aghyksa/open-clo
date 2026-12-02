@@ -1,11 +1,13 @@
 import type {
   PatternPiece,
   FabricMaterial,
+  GraphicLayer,
   SeamConnection,
   StitchType,
 } from '../types/cad';
 import { getPatternBounds, PATTERN_UNITS_PER_CM } from './patternGeometry';
 import { getGrainlineSegments, getPieceCuttingGeometry } from './cuttingGeometry';
+import { resolveGraphicAssetDataUrls } from './artworkAssets';
 
 import { sewChain, type PresetChainRef as ChainRef } from './seamChains';
 
@@ -1412,7 +1414,10 @@ export const GARMENT_TEMPLATES: GarmentTemplate[] = [
 // ==========================================
 // SVG Production Export
 // ==========================================
-export function exportPatternsToSvg(pieces: PatternPiece[]): string {
+export function exportPatternsToSvg(
+  pieces: PatternPiece[],
+  resolvedAssets?: ReadonlyMap<string, string>
+): string {
   const valid = pieces.filter((piece) => piece.points.length >= 3);
   const cutting = valid.map(getPieceCuttingGeometry);
   const padding = 12;
@@ -1468,7 +1473,8 @@ export function exportPatternsToSvg(pieces: PatternPiece[]): string {
       if (g.type === 'image') {
         const w = (g.width ?? 180) * g.scale;
         const h = (g.height ?? 180) * g.scale;
-        return `<image href="${escape(g.content)}" x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}" preserveAspectRatio="none" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" opacity="${g.opacity}" />`;
+        const href = (g.assetId && resolvedAssets?.get(g.assetId)) || g.content;
+        return `<image href="${escape(href)}" x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}" preserveAspectRatio="none" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" opacity="${g.opacity}" />`;
       }
       return `<text x="0" y="0" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" font-size="${(g.fontSize || 12) * g.scale}" fill="${escape(g.color)}" text-anchor="middle" dominant-baseline="central" opacity="${g.opacity}">${escape(g.content)}</text>`;
     }).join('\n');
@@ -1526,6 +1532,28 @@ export function exportPatternsToSvg(pieces: PatternPiece[]): string {
     <text x="${calibrationX + 72}" y="${calibrationY + 69}">Recorded only: allowance is not added; review cut lines.</text>
   </g>
 </svg>`;
+}
+
+export async function exportPatternsToSvgWithAssets(
+  pieces: PatternPiece[],
+  options: {
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+    onFallback?: (previewResolutionNames: string[]) => void;
+  } = {}
+): Promise<string> {
+  const graphics: GraphicLayer[] = [];
+  for (const piece of pieces) {
+    if (piece.points.length >= 3 && piece.graphics?.length) {
+      graphics.push(...piece.graphics);
+    }
+  }
+  const resolved = await resolveGraphicAssetDataUrls(graphics, {
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+  });
+  options.onFallback?.(resolved.previewResolutionNames);
+  return exportPatternsToSvg(pieces, resolved.dataUrlsByAssetId);
 }
 
 // ==========================================

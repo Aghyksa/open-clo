@@ -45,6 +45,7 @@ export interface GraphicLayer {
   name: string;
   type: 'text' | 'logo' | 'shape' | 'image';
   content: string; // text or label or svg or image data URL
+  assetId?: string; // full-resolution artwork stored server-side; content then holds a small preview
   x: number; // relative to piece center
   y: number;
   scale: number;

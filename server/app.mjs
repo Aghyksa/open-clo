@@ -6,6 +6,7 @@ import { mkdirSync, createReadStream, statSync } from 'node:fs';
 import { dirname, resolve, extname, sep } from 'node:path';
 import { createGzip } from 'node:zlib';
 import { Worker } from 'node:worker_threads';
+import { ASSET_ID, AssetError, createArtworkAssets } from './artworkAssets.mjs';
 
 const derive = promisify(scrypt);
 const hashToken = (value) => createHash('sha256').update(value).digest('hex');
@@ -105,6 +106,7 @@ export function createApplication({ databasePath, normalizeProject, secureCookie
     CREATE INDEX IF NOT EXISTS projects_updated ON projects(user_id, updated_at DESC, id);
     CREATE TABLE IF NOT EXISTS recovery_codes(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, code_hash TEXT NOT NULL);`);
   const prepare = (sql) => db.prepare(sql);
+  const assets = createArtworkAssets(db, databasePath);
   const statements = {
     userEmail: prepare('SELECT * FROM users WHERE email = ?'),
     addUser: prepare('INSERT INTO users VALUES(?,?,?,?,?)'),
@@ -133,6 +135,7 @@ export function createApplication({ databasePath, normalizeProject, secureCookie
   const attempts = new Map();
   let activeHashes = 0;
   let activeImports = 0;
+  let activeArtworkUploads = 0;
   const dummy = passwordHash('dummy-password-never-valid');
   const cleanup = setInterval(() => {
     const now = Date.now(); statements.expired.run(now);
@@ -210,6 +213,30 @@ export function createApplication({ databasePath, normalizeProject, secureCookie
     const user = session(request);
     const expectedAccount = request.headers['x-openclo-account'];
     if (expectedAccount && expectedAccount !== user.id) throw new HttpError(409, 'The account changed in another tab. Sign in to the original account to keep your edits private.');
+    if (path === '/api/assets' && method === 'POST') {
+      if (activeArtworkUploads >= 2) throw new HttpError(503, 'Artwork uploads are busy. Try again shortly.');
+      activeArtworkUploads++;
+      try {
+        const asset = await assets.upload(request, user.id, () => session(request));
+        return json(response, 201, asset);
+      } finally { activeArtworkUploads--; }
+    }
+    if (path.startsWith('/api/assets/') && ['GET', 'HEAD'].includes(method)) {
+      const id = path.slice('/api/assets/'.length);
+      const asset = ASSET_ID.test(id) && assets.get(user.id, id);
+      if (!asset || !statSync(asset.file, { throwIfNoEntry: false })?.isFile()) throw new HttpError(404, 'This artwork could not be found in your workspace.');
+      response.setHeader('Content-Type', asset.mime);
+      response.setHeader('Content-Length', asset.bytes);
+      response.setHeader('Content-Security-Policy', "default-src 'none'");
+      response.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+      response.setHeader('Vary', 'Cookie');
+      if (method === 'HEAD') return response.end();
+      const stream = createReadStream(asset.file);
+      response.on('close', () => stream.destroy());
+      stream.on('error', () => response.destroy());
+      stream.pipe(response);
+      return;
+    }
     if (path === '/api/patterns/cdr' && method === 'POST') {
       if (activeImports >= 2) throw new HttpError(503, 'Two pattern imports are already running. Try again shortly.');
       activeImports++;
@@ -238,7 +265,7 @@ export function createApplication({ databasePath, normalizeProject, secureCookie
       rateLimit(request); const data = await body(request, 8192); activeHashes++;
       try {
         if (!await passwordMatches(password(data.password), statements.userEmail.get(user.email).password_hash)) throw new HttpError(401, 'The password is incorrect.');
-        statements.deleteUser.run(user.id);
+        assets.deleteAccount(user.id, (id) => statements.deleteUser.run(id));
       } finally { activeHashes--; }
       response.setHeader('Set-Cookie', `${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureCookies ? '; Secure' : ''}`);
       return json(response, 200, { ok: true });
@@ -263,18 +290,23 @@ export function createApplication({ databasePath, normalizeProject, secureCookie
       try { upserts = data.upserts.map((item) => {
         if (!validVersion(item.version)) throw new Error('Invalid design version.');
         const project = normalizeProject(item.project);
-        const serialized = JSON.stringify(project);
-        if (Buffer.byteLength(serialized) > 4 * 1024 * 1024) throw new Error('Each design must be smaller than 4 MB. Resize artwork or remove unused layers.');
-        return { id: project.id, version: item.version, data: serialized };
+        return { id: project.id, version: item.version, project };
       }); } catch (error) { throw new HttpError(422, error.message); }
       const deletes = data.deletes.map((item) => {
         if (typeof item.id !== 'string' || item.id.length > 120 || !validVersion(item.version) || !item.version) throw new HttpError(422, 'Invalid design deletion.');
         return { id: item.id, version: item.version };
       });
       if (new Set([...upserts, ...deletes].map((item) => item.id)).size !== upserts.length + deletes.length) throw new HttpError(422, 'A design can only appear once in a save request.');
-      const upsertJson = JSON.stringify(upserts), deleteJson = JSON.stringify(deletes);
+      const deleteJson = JSON.stringify(deletes);
+      let previewOnlyArtwork = 0;
       db.exec('BEGIN IMMEDIATE');
       try {
+        previewOnlyArtwork = assets.restrictProjects(user.id, upserts);
+        const upsertJson = JSON.stringify(upserts.map(({ id, version, project }) => {
+          const data = JSON.stringify(project);
+          if (Buffer.byteLength(data) > 4 * 1024 * 1024) throw new HttpError(422, 'Each design must be smaller than 4 MB. Resize artwork or remove unused layers.');
+          return { id, version, data };
+        }));
         if (statements.conflicts.all(upsertJson, user.id).length || statements.deleteConflicts.all(deleteJson, user.id).length) throw new HttpError(409, 'This design changed in another tab or device. Download a backup of your edits, then reopen the saved design.');
         statements.deleteProjects.run(user.id, deleteJson);
         statements.upsert.run(user.id, Date.now(), upsertJson);
@@ -282,7 +314,12 @@ export function createApplication({ databasePath, normalizeProject, secureCookie
         if (usage.count > 100 || usage.bytes > 128 * 1024 * 1024) throw new HttpError(422, 'Your workspace supports 100 designs and 128 MB of artwork. Export or remove older designs first.');
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
-      return json(response, 200, { saved: upserts.map((item) => ({ id: item.id, version: item.version + 1 })) });
+      if (deletes.length) {
+        try { assets.collect(user.id); }
+        catch (error) { console.error('Could not collect unused artwork:', error.code); }
+      }
+      return json(response, 200, { saved: upserts.map((item) => ({ id: item.id, version: item.version + 1 })),
+        ...(previewOnlyArtwork ? { previewOnlyArtwork } : {}) });
     }
     throw new HttpError(404, 'This action could not be found.');
   }
@@ -320,10 +357,11 @@ export function createApplication({ databasePath, normalizeProject, secureCookie
       } else { response.setHeader('Content-Length', stat.size); stream.pipe(response); }
     } catch (error) {
       if (response.headersSent) { response.destroy(); return; }
-      json(response, error instanceof HttpError ? error.status : 500, { error: { message: error instanceof HttpError ? error.message : 'The server could not complete this action. Try again.' } });
+      const known = error instanceof HttpError || error instanceof AssetError;
+      json(response, known ? error.status : 500, { error: { message: known ? error.message : 'The server could not complete this action. Try again.' } });
     }
   });
   server.requestTimeout = 30000; server.headersTimeout = 10000; server.maxHeadersCount = 50;
   let closed = false;
-  return { server, close: () => { if (!closed) { closed = true; clearInterval(cleanup); db.close(); } } };
+  return { server, close: () => { if (!closed) { closed = true; clearInterval(cleanup); db.close(); assets.close(); } } };
 }

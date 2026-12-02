@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   prepareArtworkFile,
+  uploadPieceArtwork,
   fitArtworkToPiece,
   getGraphicDimensions,
   isPointInPieceGraphic,
@@ -111,6 +112,8 @@ export const PatternCanvas: React.FC = () => {
   const [hasClipboard, setHasClipboard] = useState(false);
   const [showPrintLayout, setShowPrintLayout] = useState(false);
   const [editingArtwork, setEditingArtwork] = useState<{ pieceId: string; graphicId: string } | null>(null);
+  const [artworkStatus, setArtworkStatus] = useState<{ message: string; busy: boolean } | null>(null);
+  const artworkUploadInProgress = useRef(false);
   const [pieceContextMenu, setPieceContextMenu] = useState<{
     x: number;
     y: number;
@@ -302,20 +305,32 @@ export const PatternCanvas: React.FC = () => {
     pieceId: string,
     dropWorld?: { x: number; y: number }
   ) => {
-    const piece = useCloStore.getState().pieces.find((p) => p.id === pieceId);
-    if (!piece) return;
-    if (piece.locked) {
-      setSeamToast(`${piece.name} is locked. Unlock it first.`);
+    if (artworkUploadInProgress.current) return;
+    const { activeProjectId, pieces } = useCloStore.getState();
+    const target = pieces.find((p) => p.id === pieceId);
+    if (!target) return;
+    if (target.locked) {
+      setSeamToast(`${target.name} is locked. Unlock it first.`);
       return;
     }
+    artworkUploadInProgress.current = true;
+    setArtworkStatus({ message: 'Preparing artwork…', busy: true });
     try {
-      const prepared = await prepareArtworkFile(file);
+      const prepared = await uploadPieceArtwork(file, () =>
+        setArtworkStatus({ message: 'Uploading full-resolution artwork…', busy: true }));
+      const current = useCloStore.getState();
+      const piece = current.activeProjectId === activeProjectId && current.pieces.find((p) => p.id === pieceId);
+      if (!piece || piece.locked) {
+        setArtworkStatus({ message: 'The target panel changed during upload. Select an unlocked panel and place the artwork again.', busy: false });
+        return;
+      }
       const dropLocal = dropWorld ? localPoint(dropWorld, piece.position, piece.rotation) : undefined;
       const fitted = fitArtworkToPiece(piece, prepared.naturalWidth, prepared.naturalHeight, dropLocal);
       const graphicId = addGraphicLayer(piece.id, {
         name: prepared.name,
         type: 'image',
         content: prepared.dataUrl,
+        ...(prepared.assetId ? { assetId: prepared.assetId } : {}),
         x: fitted.x,
         y: fitted.y,
         width: fitted.width,
@@ -327,9 +342,12 @@ export const PatternCanvas: React.FC = () => {
       });
       selectPiece(piece.id);
       setEditingArtwork({ pieceId: piece.id, graphicId });
-      setSeamToast(`Placed "${prepared.name}" inside ${piece.name}. Drag to position, Esc when done.`);
+      setArtworkStatus(prepared.notice ? { message: prepared.notice, busy: false } : null);
+      if (!prepared.notice) setSeamToast(`Placed "${prepared.name}" inside ${piece.name}. Drag to position, Esc when done.`);
     } catch (error) {
-      setSeamToast(error instanceof Error ? error.message : 'Could not load image file.');
+      setArtworkStatus({ message: error instanceof Error ? error.message : 'Could not load image file.', busy: false });
+    } finally {
+      artworkUploadInProgress.current = false;
     }
   }, [addGraphicLayer, selectPiece]);
 
@@ -3129,6 +3147,12 @@ export const PatternCanvas: React.FC = () => {
       )}
 
       {/* CLO3D Dynamic Toast / Status Banner */}
+      {artworkStatus && (
+        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-40 w-max max-w-[calc(100%-3rem)] bg-[#141824] text-slate-100 text-xs px-4 py-2 rounded-lg border border-blue-500/50 shadow-lg flex items-center gap-3">
+          <span role="status">{artworkStatus.message}</span>
+          {!artworkStatus.busy && <button onClick={() => setArtworkStatus(null)} className="underline shrink-0">Dismiss</button>}
+        </div>
+      )}
       {seamToast && (
         <div role="status" className="absolute bottom-24 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-3rem)] bg-[#141824]/95 text-slate-100 text-xs px-4 py-2 rounded-full border border-blue-500/50 shadow-2xl flex items-center gap-2 backdrop-blur-md animate-in fade-in zoom-in duration-200 pointer-events-none">
           <Scissors className="w-3.5 h-3.5 text-blue-400 shrink-0" />

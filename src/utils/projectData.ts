@@ -2,6 +2,7 @@ import type { CloProject, PatternPiece, SeamEdge, SeamConnection, GraphicDecal, 
 import { GARMENT_TEMPLATES, FABRIC_PRESETS, GRAPHIC_PRESETS, STITCH_PRESETS } from './patternPresets';
 import { arrangePatternPieces } from './patternGeometry';
 import { isFoldEdgeChain } from './foldGeometry';
+import { ARTWORK_ASSET_ID, MAX_ARTWORK_PREVIEW_CHARS } from './artworkAssetLimits';
 
 export function createDefaultProject(templateId = 'uniqlo-u-boxy-tee', name?: string): CloProject {
   const tmpl = GARMENT_TEMPLATES.find((t) => t.id === templateId) || GARMENT_TEMPLATES[0];
@@ -175,8 +176,17 @@ export function normalizePatternPiece(value: unknown, index = 0): PatternPiece {
     const g = record(value, 'Pattern graphic');
     if (!['text', 'logo', 'shape', 'image'].includes(g.type as string)) throw new Error('Unsupported pattern graphic.');
     const isImage = g.type === 'image';
-    const content = text(g.content, isImage ? '' : 'Graphic', 'Graphic content', isImage ? 2 * 1024 * 1024 : 500);
-    if (isImage && !/^data:image\/(png|jpeg|webp|gif|svg\+xml)[;,]/i.test(content)) {
+    const assetId = g.assetId;
+    if (assetId !== undefined && (!isImage || typeof assetId !== 'string' || !ARTWORK_ASSET_ID.test(assetId))) {
+      throw new Error('Invalid artwork asset ID.');
+    }
+    const contentLimit = typeof assetId === 'string' ? MAX_ARTWORK_PREVIEW_CHARS : isImage ? 2 * 1024 * 1024 : 500;
+    const content = text(g.content, isImage ? '' : 'Graphic', 'Graphic content', contentLimit);
+    if (typeof assetId === 'string' && (!/^data:image\/(png|jpeg|webp);base64,/i.test(content)
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(content.slice(content.indexOf(',') + 1)))) {
+      throw new Error('Artwork previews must be included as PNG, JPEG, or WebP image data.');
+    }
+    if (isImage && assetId === undefined && !/^data:image\/(png|jpeg|webp|gif|svg\+xml)[;,]/i.test(content)) {
       throw new Error('Artwork images must be included as PNG, JPEG, WebP, GIF, or SVG data.');
     }
     return {
@@ -184,6 +194,7 @@ export function normalizePatternPiece(value: unknown, index = 0): PatternPiece {
       name: text(g.name, 'Graphic', 'Graphic name'),
       type: g.type as 'text' | 'logo' | 'shape' | 'image',
       content,
+      ...(typeof assetId === 'string' ? { assetId } : {}),
       x: number(g.x, 0, 'Graphic X', -10000, 10000),
       y: number(g.y, 0, 'Graphic Y', -10000, 10000),
       scale: number(g.scale, 1, 'Graphic scale', 0.01, 20),

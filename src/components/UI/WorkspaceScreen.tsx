@@ -13,6 +13,7 @@ export function WorkspaceScreen({ onHelp }: { onHelp: () => void }) {
   const { user, designs, openDesign, createDesign, busy, error, signOut, legacyCount, importLegacy, recoveryCode, dismissRecovery, refreshDesigns } = useWorkspaceStore();
   const [query, setQuery] = useState(''); const [template, setTemplate] = useState<string | null>(null);
   const [name, setName] = useState(''); const [actionError, setActionError] = useState<string | null>(null);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [changing, setChanging] = useState(false); const [editing, setEditing] = useState<DesignSummary | null>(null);
   const [deleting, setDeleting] = useState<DesignSummary | null>(null); const [settings, setSettings] = useState(false);
   const [patternImport, setPatternImport] = useState(false);
@@ -38,11 +39,17 @@ export function WorkspaceScreen({ onHelp }: { onHelp: () => void }) {
   }
   async function importFile(file?: File) {
     if (!file) return;
-    setActionError(null); setChanging(true);
+    setActionError(null); setBackupNotice(null); setChanging(true);
     try {
       if (file.size > MAX_BACKUP_BYTES) throw new Error('Choose a backup smaller than 24 MB.');
       const projects = parseProjectBackup(await file.text()).map((project) => ({ ...project, id: crypto.randomUUID() }));
-      await workspaceRequest('/projects/batch', 'POST', { upserts: projects.map((project) => ({ project, version: 0 })), deletes: [] });
+      const result = await workspaceRequest<{ previewOnlyArtwork?: number }>('/projects/batch', 'POST', {
+        upserts: projects.map((project) => ({ project, version: 0 })), deletes: [],
+      });
+      if (result.previewOnlyArtwork) {
+        const count = result.previewOnlyArtwork;
+        setBackupNotice(`Imported ${count} artwork ${count === 1 ? 'layer' : 'layers'} at preview resolution only. Place the original files again for full-resolution printing.`);
+      }
       await refreshDesigns();
     } catch (failure) { setActionError((failure as Error).message); }
     finally { setChanging(false); if (input.current) input.current.value = ''; }
@@ -71,6 +78,7 @@ export function WorkspaceScreen({ onHelp }: { onHelp: () => void }) {
       <div className="flex flex-wrap items-end justify-between gap-5 mb-8"><div><p className="text-xs uppercase tracking-[.15em] text-teal-800 mb-2">A space for your next idea</p><h1 className="font-serif text-4xl md:text-5xl">My workspace</h1><p className="text-stone-500 mt-3">{designs.length ? `${designs.length} private design${designs.length === 1 ? '' : 's'}. Pick up where you left off.` : 'Choose a template below to create your first design.'}</p></div><div className="flex gap-2"><button onClick={() => input.current?.click()} disabled={changing} className="border border-stone-300 rounded-lg px-4 py-2.5 flex gap-2 items-center text-sm bg-white"><Upload size={16} />Import backup</button>{designs.length > 0 && <button onClick={exportAll} disabled={changing} className="border border-stone-300 rounded-lg px-4 py-2.5 text-sm">Export all</button>}</div></div>
       <input ref={input} type="file" accept=".json,application/json" className="hidden" aria-label="Import project JSON" onChange={(e) => importFile(e.target.files?.[0])} />
       {(error || actionError) && <p role="alert" className="mb-6 p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800">{actionError || error}</p>}
+      {backupNotice && <p role="status" className="mb-6 p-4 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-900">{backupNotice}</p>}
       {legacyCount > 0 && <div className="mb-6 flex flex-wrap items-center justify-between gap-3 bg-amber-50 border border-amber-200 p-4 rounded-xl text-sm"><p>{legacyCount} design{legacyCount === 1 ? '' : 's'} found in this browser. Import them only if they belong to you.</p><button disabled={busy} onClick={importLegacy} className="font-semibold text-teal-800 underline">Import my browser designs</button></div>}
       {designs.length > 0 && <section className="mb-12" aria-label="Your designs"><div className="flex flex-wrap items-center justify-between gap-4 mb-5"><h2 className="text-lg font-semibold">Your designs</h2><label className="flex gap-2 items-center bg-white border border-stone-300 px-3 py-2 rounded-lg"><Search size={16} className="text-stone-400" /><input aria-label="Search your designs" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a design" className="text-sm bg-transparent outline-none w-44" /></label></div>
         {!filtered.length && <p className="text-stone-500 py-8">No designs match “{query}”.</p>}

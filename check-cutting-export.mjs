@@ -7,7 +7,7 @@ import { createCheckServer } from './check-vite.mjs';
 
 const server = await createCheckServer('silent');
 try {
-  const { exportPatternsToSvg } = await server.ssrLoadModule('/src/utils/patternPresets.ts');
+  const { exportPatternsToSvg, exportPatternsToSvgWithAssets } = await server.ssrLoadModule('/src/utils/patternPresets.ts');
   const piece = {
     id: 'front', name: 'Front <panel>', rotation: Math.PI / 2, position: { x: 100, y: 50 },
     placement: { origin3D: [0, 0, 0], rotation3D: [0, 0, 0] },
@@ -187,6 +187,30 @@ try {
   assert.match(artSvg, /data-cut-quantity="2"[^>]*>2 x<\/text>/, 'centered cut quantity label is exported');
   const artReimport = parsePatternSvg(artSvg);
   assert.equal(artReimport.candidates.length, 1, 'base fill and clipped artwork do not duplicate panels on reimport');
+
+  const hiResBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC',
+    'base64'
+  );
+  const hiResPiece = {
+    ...artworkPiece,
+    graphics: [{ ...artworkPiece.graphics[0], assetId: 'asset-cut-hi' }],
+  };
+  const hiResSvg = await exportPatternsToSvgWithAssets([hiResPiece], {
+    fetchImpl: async (url) => (
+      url === '/api/assets/asset-cut-hi'
+        ? new Response(hiResBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+        : new Response('missing', { status: 404 })
+    ),
+  });
+  assert.ok(hiResSvg.includes(`data:image/png;base64,${hiResBytes.toString('base64')}`), '2D SVG export inlines full-resolution asset');
+  let cutFallback = [];
+  const fallbackSvg = await exportPatternsToSvgWithAssets([hiResPiece], {
+    fetchImpl: async () => new Response('missing', { status: 404 }),
+    onFallback: (names) => { cutFallback = names; },
+  });
+  assert.ok(fallbackSvg.includes(sampleImg), '2D SVG export falls back to preview content when asset fetch fails');
+  assert.deepEqual(cutFallback, ['Leaf Motif']);
 
   const {candidatesToPatternPieces}=await server.ssrLoadModule('/src/utils/patternImport.ts');
   for(const path of process.argv.slice(2)) {

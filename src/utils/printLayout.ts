@@ -1,6 +1,7 @@
 import type { EdgeCurvature, GraphicLayer, PatternPiece, Point2D } from '../types/cad';
 import { getPatternBounds, PATTERN_UNITS_PER_CM } from './patternGeometry';
 import { getFoldBoundary } from './foldGeometry';
+import { resolveGraphicAssetDataUrls } from './artworkAssets';
 
 export interface PrintLayoutOptions {
   fabricWidthCm?: number;
@@ -38,13 +39,18 @@ export interface PngExportSize {
   widthPx: number;
   heightPx: number;
   effectiveDpi: number;
+  exactDpi: number;
+  requestedDpi: number;
   capped: boolean;
+  capReason?: string;
   requestedWidthPx: number;
   requestedHeightPx: number;
+  stripHeightPx: number;
+  stripCount: number;
 }
 
-export const MAX_PNG_DIMENSION = 8192;
-export const MAX_PNG_PIXELS = 48_000_000;
+export const MAX_PNG_WIDTH = 16384;
+export const MAX_STRIP_PIXELS = 8_000_000;
 
 export function computePngExportSize(widthCm: number, heightCm: number, requestedDpi = 150): PngExportSize {
   const safeW = Math.max(0.1, widthCm);
@@ -53,19 +59,42 @@ export function computePngExportSize(widthCm: number, heightCm: number, requeste
   const requestedWidthPx = Math.max(1, Math.round((safeW / 2.54) * dpi));
   const requestedHeightPx = Math.max(1, Math.round((safeH / 2.54) * dpi));
 
-  let scale = 1;
-  if (requestedWidthPx > MAX_PNG_DIMENSION) scale = Math.min(scale, MAX_PNG_DIMENSION / requestedWidthPx);
-  if (requestedHeightPx > MAX_PNG_DIMENSION) scale = Math.min(scale, MAX_PNG_DIMENSION / requestedHeightPx);
-  const totalPixels = requestedWidthPx * scale * requestedHeightPx * scale;
-  if (totalPixels > MAX_PNG_PIXELS) {
-    scale *= Math.sqrt(MAX_PNG_PIXELS / totalPixels);
+  let widthPx = requestedWidthPx;
+  let heightPx = requestedHeightPx;
+  let exactDpi = dpi;
+  let effectiveDpi = dpi;
+  let capped = false;
+  let capReason: string | undefined;
+
+  if (requestedWidthPx > MAX_PNG_WIDTH) {
+    const scale = MAX_PNG_WIDTH / requestedWidthPx;
+    widthPx = MAX_PNG_WIDTH;
+    heightPx = Math.max(1, Math.round(requestedHeightPx * scale));
+    exactDpi = (widthPx * 2.54) / safeW;
+    effectiveDpi = Math.max(1, Math.round(exactDpi));
+    capped = true;
+    capReason = `Sheet width at ${dpi} DPI (${requestedWidthPx} px) exceeds the ${MAX_PNG_WIDTH} px browser canvas limit. Lowered to ${widthPx} × ${heightPx} px (${effectiveDpi} DPI).`;
   }
 
-  const capped = scale < 0.9999;
-  const widthPx = Math.max(1, Math.round(requestedWidthPx * scale));
-  const heightPx = Math.max(1, Math.round(requestedHeightPx * scale));
-  const effectiveDpi = Math.max(1, Math.round(dpi * scale));
-  return { widthPx, heightPx, effectiveDpi, capped, requestedWidthPx, requestedHeightPx };
+  const stripHeightPx = Math.max(
+    1,
+    Math.min(heightPx, MAX_PNG_WIDTH, Math.floor(MAX_STRIP_PIXELS / Math.max(1, widthPx)))
+  );
+  const stripCount = Math.ceil(heightPx / stripHeightPx);
+
+  return {
+    widthPx,
+    heightPx,
+    effectiveDpi,
+    exactDpi,
+    requestedDpi: dpi,
+    capped,
+    capReason,
+    requestedWidthPx,
+    requestedHeightPx,
+    stripHeightPx,
+    stripCount,
+  };
 }
 
 function reflectAcrossLine(p: { x: number; y: number }, start: { x: number; y: number }, ux: number, uy: number) {
@@ -409,15 +438,32 @@ function escapeXml(value: string): string {
   );
 }
 
-export function exportPrintSheetToSvg(
+export interface ExportPrintSheetSvgOptions {
+  includeCutLines?: boolean;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  onFallback?: (previewResolutionNames: string[]) => void;
+}
+
+export async function exportPrintSheetToSvg(
   layout: PrintLayoutResult,
-  options: { includeCutLines?: boolean } = {}
-): string {
+  options: ExportPrintSheetSvgOptions = {}
+): Promise<string> {
   const includeCutLines = options.includeCutLines !== false;
   const w = Math.max(1, layout.sheetWidthUnits);
   const h = Math.max(1, layout.sheetHeightUnits);
   const widthMm = ((w / PATTERN_UNITS_PER_CM) * 10).toFixed(3);
   const heightMm = ((h / PATTERN_UNITS_PER_CM) * 10).toFixed(3);
+
+  const allGraphics: GraphicLayer[] = [];
+  for (const pl of layout.placements) {
+    if (pl.piece.graphics?.length) allGraphics.push(...pl.piece.graphics);
+  }
+  const resolved = await resolveGraphicAssetDataUrls(allGraphics, {
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+  });
+  options.onFallback?.(resolved.previewResolutionNames);
 
   const items = layout.placements.map((pl, index) => {
     const d = buildPiecePathD(pl.piece);
@@ -430,7 +476,8 @@ export function exportPrintSheetToSvg(
       if (g.type === 'image') {
         const gw = (g.width ?? 180) * g.scale;
         const gh = (g.height ?? 180) * g.scale;
-        return `<image href="${escapeXml(g.content)}" x="${-gw / 2}" y="${-gh / 2}" width="${gw}" height="${gh}" preserveAspectRatio="none" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" opacity="${g.opacity}" />`;
+        const href = (g.assetId && resolved.dataUrlsByAssetId.get(g.assetId)) || g.content;
+        return `<image href="${escapeXml(href)}" x="${-gw / 2}" y="${-gh / 2}" width="${gw}" height="${gh}" preserveAspectRatio="none" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" opacity="${g.opacity}" />`;
       }
       return `<text x="0" y="0" transform="translate(${g.x} ${g.y}) rotate(${deg})${flip}" font-size="${(g.fontSize || 12) * g.scale}" fill="${escapeXml(g.color)}" text-anchor="middle" dominant-baseline="central" opacity="${g.opacity}">${escapeXml(g.content)}</text>`;
     }).join('\n      ');

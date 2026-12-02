@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useCloStore } from '../../store/useCloStore';
-import { exportPatternsToSvg, GARMENT_TEMPLATES, FABRIC_PRESETS, FASHION_COLOR_PALETTES } from '../../utils/patternPresets';
+import { exportPatternsToSvgWithAssets, GARMENT_TEMPLATES, FABRIC_PRESETS, FASHION_COLOR_PALETTES } from '../../utils/patternPresets';
 import { downloadFile } from '../../utils/download';
 import { PatternDraftDialog } from './PatternDraftDialog';
 import {
@@ -42,8 +42,9 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
   const [showDraft, setShowDraft] = useState(false);
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
 
-  const handleExportSvg = () => {
-    downloadFile(exportPatternsToSvg(pieces), `openclo-pattern-${Date.now()}.svg`, 'image/svg+xml;charset=utf-8');
+  const handleExportSvg = async () => {
+    const svg = await exportPatternsToSvgWithAssets(pieces);
+    downloadFile(svg, `openclo-pattern-${Date.now()}.svg`, 'image/svg+xml;charset=utf-8');
     setDownloadSuccess('2D SVG Pattern Downloaded');
     setTimeout(() => setDownloadSuccess(null), 3000);
   };

@@ -1,6 +1,10 @@
 import type { GraphicLayer, PatternPiece } from '../../types/cad';
 import { getPatternBounds } from '../../utils/patternGeometry';
 import { localPoint } from '../../utils/canvasInteraction';
+import { workspaceRequest } from '../../store/useWorkspaceStore';
+import {
+  ARTWORK_ASSET_ID, MAX_ARTWORK_ASSET_BYTES, MAX_ARTWORK_ASSET_PIXELS, MAX_ARTWORK_PREVIEW_CHARS,
+} from '../../utils/artworkAssetLimits';
 
 export const MAX_ARTWORK_LONGEST_SIDE = 3000;
 export const MAX_ARTWORK_DATA_URL_CHARS = 1_200_000;
@@ -92,45 +96,103 @@ function rasterizeAndCompress(img: HTMLImageElement, maxSide: number): string {
   return dataUrl;
 }
 
-export async function prepareArtworkFile(file: File): Promise<PreparedArtwork> {
+async function readArtwork<T>(
+  file: File,
+  process: (img: HTMLImageElement, artwork: Omit<PreparedArtwork, 'dataUrl'>, isSvg: boolean) => Promise<T>,
+): Promise<T> {
   const mime = file.type.toLowerCase();
   const isSvg = mime === 'image/svg+xml' || /\.svg$/i.test(file.name);
   const isAllowed = isSvg || /^image\/(png|jpeg|jpg|webp|gif)$/i.test(mime) || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
-  if (!isAllowed) {
-    throw new Error('Choose a PNG, JPG, WebP, GIF, or SVG image.');
-  }
-
-  const baseName = file.name.replace(/\.[^.]+$/, '').trim().slice(0, 80) || 'Artwork';
-
-  if (isSvg) {
-    const rawDataUrl = await readAsDataUrl(file);
-    const img = await loadImage(rawDataUrl);
-    const naturalWidth = Math.max(1, img.naturalWidth || 400);
-    const naturalHeight = Math.max(1, img.naturalHeight || 400);
-    if (rawDataUrl.length <= MAX_ARTWORK_DATA_URL_CHARS && /^data:image\/svg\+xml[;,]/i.test(rawDataUrl)) {
-      return { name: baseName, dataUrl: rawDataUrl, naturalWidth, naturalHeight };
-    }
-    const compressed = rasterizeAndCompress(img, MAX_ARTWORK_LONGEST_SIDE);
-    return { name: baseName, dataUrl: compressed, naturalWidth, naturalHeight };
-  }
-
-  const objectUrl = URL.createObjectURL(file);
+  if (!isAllowed) throw new Error('Choose a PNG, JPG, WebP, GIF, or SVG image.');
+  const source = URL.createObjectURL(isSvg ? file.slice(0, file.size, 'image/svg+xml') : file);
   try {
-    const img = await loadImage(objectUrl);
-    const naturalWidth = Math.max(1, img.naturalWidth || 400);
-    const naturalHeight = Math.max(1, img.naturalHeight || 400);
-    const needsResize = Math.max(naturalWidth, naturalHeight) > MAX_ARTWORK_LONGEST_SIDE;
-    if (!needsResize && file.size <= Math.floor(MAX_ARTWORK_DATA_URL_CHARS * 0.72)) {
-      const original = await readAsDataUrl(file);
-      if (/^data:image\/(png|jpeg|webp|gif)[;,]/i.test(original) && original.length <= MAX_ARTWORK_DATA_URL_CHARS) {
-        return { name: baseName, dataUrl: original, naturalWidth, naturalHeight };
-      }
-    }
-    const compressed = rasterizeAndCompress(img, MAX_ARTWORK_LONGEST_SIDE);
-    return { name: baseName, dataUrl: compressed, naturalWidth, naturalHeight };
-  } finally {
-    URL.revokeObjectURL(objectUrl);
+    const img = await loadImage(source);
+    const name = file.name.replace(/\.[^.]+$/, '').trim().slice(0, 80) || 'Artwork';
+    return await process(img, { name, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight }, isSvg);
+  } finally { URL.revokeObjectURL(source); }
+}
+
+async function inlineArtwork(file: File, img: HTMLImageElement, isSvg: boolean): Promise<string> {
+  const fitsInline = Math.max(img.naturalWidth, img.naturalHeight) <= MAX_ARTWORK_LONGEST_SIDE;
+  if ((isSvg || fitsInline) && file.size <= Math.floor(MAX_ARTWORK_DATA_URL_CHARS * (isSvg ? 0.75 : 0.72))) {
+    const original = await readAsDataUrl(file);
+    if (/^data:image\/(png|jpeg|webp|gif|svg\+xml)[;,]/i.test(original) && original.length <= MAX_ARTWORK_DATA_URL_CHARS) return original;
   }
+  return rasterizeAndCompress(img, MAX_ARTWORK_LONGEST_SIDE);
+}
+
+export function prepareArtworkFile(file: File): Promise<PreparedArtwork> {
+  return readArtwork(file, async (img, artwork, isSvg) => ({
+    ...artwork, dataUrl: await inlineArtwork(file, img, isSvg),
+  }));
+}
+
+async function encodeArtwork(img: HTMLImageElement, isSvg: boolean, isPhoto: boolean): Promise<Blob> {
+  const maxSide = isSvg ? 8000 : 16000;
+  const { naturalWidth: width, naturalHeight: height } = img;
+  let ratio = Math.min(maxSide / Math.max(width, height), Math.sqrt(MAX_ARTWORK_ASSET_PIXELS / (width * height)), isSvg ? Infinity : 1);
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Could not prepare full-resolution artwork.');
+  const mime = isSvg ? 'image/png' : isPhoto ? 'image/jpeg' : 'image/webp';
+  try {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      canvas.width = Math.max(1, Math.floor(width * ratio));
+      canvas.height = Math.max(1, Math.floor(height * ratio));
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, 0.92));
+      if (blob && blob.size <= MAX_ARTWORK_ASSET_BYTES) return blob;
+      ratio *= 0.75;
+    }
+    throw new Error('Could not fit the artwork within the 24 MB upload limit.');
+  } finally { canvas.width = canvas.height = 1; }
+}
+
+function artworkPreview(img: HTMLImageElement) {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Could not prepare the artwork preview.');
+  const { naturalWidth: width, naturalHeight: height } = img;
+  let ratio = Math.min(1, 1024 / Math.max(width, height));
+  while (true) {
+    canvas.width = Math.max(1, Math.round(width * ratio));
+    canvas.height = Math.max(1, Math.round(height * ratio));
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const preview = canvas.toDataURL('image/webp', 0.85);
+    if (preview.length <= MAX_ARTWORK_PREVIEW_CHARS && preview !== 'data:,') return preview;
+    if (canvas.width === 1 && canvas.height === 1) throw new Error('Could not encode the artwork preview.');
+    ratio *= 0.75;
+  }
+}
+
+interface PlacedArtwork extends PreparedArtwork {
+  assetId?: string;
+  notice?: string;
+}
+
+export function uploadPieceArtwork(file: File, onUpload: () => void): Promise<PlacedArtwork> {
+  return readArtwork(file, async (img, artwork, isSvg) => {
+    const isGif = !isSvg && (file.type === 'image/gif' || /\.gif$/i.test(file.name));
+    if (isGif) {
+      return { ...artwork, dataUrl: await inlineArtwork(file, img, false), notice: 'GIF artwork is preview resolution only.' };
+    }
+    try {
+      const sizeLimited = file.size > MAX_ARTWORK_ASSET_BYTES;
+      const pixelLimited = img.naturalWidth * img.naturalHeight > MAX_ARTWORK_ASSET_PIXELS;
+      const isPhoto = /^image\/(jpeg|jpg)$/i.test(file.type) || /\.jpe?g$/i.test(file.name);
+      const original = isSvg || sizeLimited || pixelLimited ? await encodeArtwork(img, isSvg, isPhoto) : file;
+      const dataUrl = artworkPreview(img);
+      onUpload();
+      const { id } = await workspaceRequest<{ id: string }>('/assets', 'POST', original);
+      if (typeof id !== 'string' || !ARTWORK_ASSET_ID.test(id)) throw new Error('The server did not confirm the artwork upload.');
+      const limit = sizeLimited ? '24 MB' : '64 megapixels';
+      const notice = sizeLimited || pixelLimited ? `Artwork was re-encoded to fit the ${limit} upload limit.` : undefined;
+      return { ...artwork, dataUrl, assetId: id, notice };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Could not upload the original image.';
+      return { ...artwork, dataUrl: await inlineArtwork(file, img, isSvg), notice: `Placed at preview resolution only. ${reason}` };
+    }
+  });
 }
 
 export function fitArtworkToPiece(
