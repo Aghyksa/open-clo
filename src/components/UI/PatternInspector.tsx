@@ -7,6 +7,7 @@ import { getFoldBoundary } from '../../utils/foldGeometry';
 import type { AvatarConfig, CuttingDetails, PanelRole, PatternPiece } from '../../types/cad';
 import { Layers, Lock, Scissors, Ruler } from 'lucide-react';
 import { BoundarySewDialog } from './BoundarySewDialog';
+import { Select } from './Select';
 
 const detailInput = 'w-full bg-[#1d2029] border border-slate-700 rounded-md px-2 py-2 text-white disabled:opacity-40';
 const panelRoles: [PanelRole, string][] = [['front', 'Front body'], ['back', 'Back body'],
@@ -37,12 +38,9 @@ function AdjustSizeForm({ piece }: { piece: PatternPiece }) {
   }}>
     <fieldset disabled={piece.locked} className="space-y-2">
       <label className="block">Direction
-        <select className={detailInput} value={axis} onChange={(event) => {
-          setAxis(event.target.value === 'x' ? 'x' : 'y'); setPosition(null); setFeedback(null);
-        }}>
-          <option value="y">Length · horizontal line</option>
-          <option value="x">Width · vertical line</option>
-        </select>
+        <Select className={detailInput} value={axis} onChange={(value) => {
+          setAxis(value === 'x' ? 'x' : 'y'); setPosition(null); setFeedback(null);
+        }} options={[{ value: 'y', label: 'Length · horizontal line' }, { value: 'x', label: 'Width · vertical line' }]} />
       </label>
       <div className="grid grid-cols-2 gap-2">
         <label>Amount (cm)<input className={detailInput} name="adjustment" type="number" step="any" defaultValue="7" required /></label>
@@ -146,10 +144,8 @@ const PieceDetailsForm: React.FC<{ piece: PatternPiece; avatar: AvatarConfig }> 
         <input name="pieceName" required maxLength={120} defaultValue={piece.name} className={detailInput} />
       </label>
       <label className="block space-y-1.5">3D placement
-        <select name="panelRole" defaultValue={piece.role || ''} className={detailInput}>
-          <option value="">Keep current placement</option>
-          {panelRoles.map(([role, label]) => <option key={role} value={role}>{label}</option>)}
-        </select>
+        <Select name="panelRole" defaultValue={piece.role || ''} className={detailInput}
+          options={[{ value: '', label: 'Keep current placement' }, ...panelRoles.map(([role, label]) => ({ value: role, label }))]} />
       </label>
       <p className="text-[11px] text-slate-400 leading-relaxed">Placement starts the panel near the body part. Connect matching edges with Sew to assemble it.</p>
       <label className="flex gap-2 items-start">
@@ -204,7 +200,8 @@ const PieceDetailsForm: React.FC<{ piece: PatternPiece; avatar: AvatarConfig }> 
               <input name={`notchPosition${notch.key}`} type="number" required min={0} max={100} step={0.1} defaultValue={Number((notch.param * 100).toFixed(1))} className={detailInput} />
             </label>
             <label className="block space-y-1">Marks
-              <select name={`notchCount${notch.key}`} defaultValue={notch.count} className={detailInput}><option value={1}>Single</option><option value={2}>Double</option></select>
+              <Select name={`notchCount${notch.key}`} defaultValue={String(notch.count)} className={detailInput}
+                options={[{ value: '1', label: 'Single' }, { value: '2', label: 'Double' }]} />
             </label>
           </div>
         </div>)}
@@ -259,14 +256,14 @@ export const PatternInspector: React.FC = () => {
                 className={`w-full flex items-center gap-2 text-left px-3 py-2.5 rounded-lg border ${selectedPieceId === piece.id
                   ? 'bg-amber-400/10 border-amber-400/50 text-amber-200' : 'border-transparent hover:bg-slate-800 text-slate-300'}`}>
                 <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: piece.color || '#94a3b8' }} />
-                <span className="flex-1">{piece.name}</span>{piece.locked && <Lock className="w-3 h-3" />}
+                <span className="flex-1 min-w-0 truncate" title={piece.name}>{piece.name}</span>{piece.locked && <Lock className="w-3 h-3 shrink-0" />}
               </button>
             ))}
           </div>
         </section>
         {selected && bounds ? (
           <section className="border-t border-slate-800 pt-4">
-            <h3 className="font-semibold text-white mb-1">{selected.name}</h3>
+            <h3 className="font-semibold text-white mb-1 [overflow-wrap:anywhere]">{selected.name}</h3>
             <p className="text-[11px] text-slate-400 mb-3">Flat piece size, before sewing.</p>
             <form key={`${selected.id}:${bounds.width}:${bounds.height}`} onSubmit={resize} className="space-y-3">
               <div className="grid grid-cols-2 gap-3">
@@ -299,9 +296,9 @@ export const PatternInspector: React.FC = () => {
             <details className="border-t border-slate-800 mt-4 pt-3" open={activeTool === 'vertex' || activeTool === 'curve'}>
               <summary className="cursor-pointer text-slate-300">Point &amp; curve precision</summary>
               <label className="block space-y-1.5 mt-3">Outline point
-                <select value={pointIndex} disabled={selected.locked} className={detailInput} onChange={(event) => {
-                  setActiveTool('vertex'); selectVertex(Number(event.currentTarget.value));
-                }}>{selected.points.map((point, index) => <option key={point.id} value={index}>Point {index + 1}</option>)}</select>
+                <Select value={String(pointIndex)} disabled={selected.locked} className={detailInput} onChange={(value) => {
+                  setActiveTool('vertex'); selectVertex(Number(value));
+                }} options={selected.points.map((_, index) => ({ value: String(index), label: `Point ${index + 1}` }))} />
               </label>
               <OutlinePointForm key={`${selected.id}:${pointIndex}:${selected.points[pointIndex].x}:${selected.points[pointIndex].y}:${JSON.stringify(selected.edgeCurvatures?.[pointIndex])}`}
                 piece={selected} index={pointIndex} />
@@ -343,9 +340,8 @@ export const PatternInspector: React.FC = () => {
           <summary className="cursor-pointer text-slate-300">Body measurements</summary>
           <p className="text-[11px] text-slate-500 mt-2">Changes the body used for the 3D fit. Enter the actual measurements, including for children. This does not resize or grade the pattern.</p>
           <label className="block space-y-1 mt-3">Mannequin
-            <select value={avatar.gender} onChange={(event) => setAvatarMeasurement('gender', event.currentTarget.value)} className={detailInput}>
-              <option value="female">Female</option><option value="male">Male</option>
-            </select>
+            <Select value={avatar.gender} onChange={(value) => setAvatarMeasurement('gender', value)} className={detailInput}
+              options={[{ value: 'female', label: 'Female' }, { value: 'male', label: 'Male' }]} />
           </label>
           <div className="grid grid-cols-2 gap-3 mt-3">
             {([['height', 'Height'], ['chestCircumference', 'Chest'], ['waistCircumference', 'Waist'], ['hipsCircumference', 'Hips'], ['shoulderWidth', 'Shoulders']] as const)

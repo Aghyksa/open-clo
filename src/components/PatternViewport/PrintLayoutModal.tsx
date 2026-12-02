@@ -11,6 +11,7 @@ import { PATTERN_UNITS_PER_CM } from '../../utils/patternGeometry';
 import { encodePngStrips } from '../../utils/pngStream';
 import { getInlinePreviewArtworkNames, loadExportImageBitmaps } from '../../utils/artworkAssets';
 import { downloadFile } from '../../utils/download';
+import { Select } from '../UI/Select';
 
 interface PrintLayoutModalProps {
   open: boolean;
@@ -430,16 +431,17 @@ export const PrintLayoutModal: React.FC<PrintLayoutModalProps> = ({
           </label>
           <label className="flex flex-col gap-1">
             <span className="text-slate-400">PNG resolution (DPI)</span>
-            <select
+            <Select
               disabled={busy}
-              value={dpi}
-              onChange={(e) => setDpi(Number(e.target.value))}
+              value={String(dpi)}
+              onChange={(value) => setDpi(Number(value))}
+              options={[
+                { value: '72', label: '72 DPI (draft)' },
+                { value: '150', label: '150 DPI (standard)' },
+                { value: '300', label: '300 DPI (high detail)' },
+              ]}
               className="bg-[#1c202c] border border-slate-700 rounded-lg px-2.5 py-1.5 text-white text-xs outline-none focus:border-teal-500 disabled:opacity-50"
-            >
-              <option value={72}>72 DPI (draft)</option>
-              <option value={150}>150 DPI (standard)</option>
-              <option value={300}>300 DPI (high detail)</option>
-            </select>
+            />
           </label>
           <label className="flex items-center gap-2 self-end pb-1.5 cursor-pointer">
             <input

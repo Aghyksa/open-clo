@@ -6,6 +6,7 @@ import { BUNKA_MEASUREMENT_FIELDS, BUNKA_SIZES, draftBunkaBlock, exportBunkaGrad
 import { createDefaultProject, normalizeProject } from '../../utils/projectData';
 import type { CloProject } from '../../types/cad';
 import { Dialog } from './Dialog';
+import { Select } from './Select';
 
 export function PatternDraftDialog({ onClose }: { onClose: () => void }) {
   const [size, setSize] = useState<keyof typeof BUNKA_SIZES | 'Custom'>('M');
@@ -61,10 +62,10 @@ export function PatternDraftDialog({ onClose }: { onClose: () => void }) {
     <div className="space-y-4">
       <fieldset disabled={busy || !!prepared} className="space-y-4">
         <label className="block text-sm">Size
-          <select className="account-input" value={size} onChange={(event) => setSize(event.target.value as typeof size)}>
-            <option value="S">S · Table 13</option><option value="M">M · Table 13</option>
-            <option value="L">L · Table 13</option><option value="Custom">Custom measurements</option>
-          </select>
+          <Select tone="light" className="account-input" value={size} onChange={(value) => setSize(value as typeof size)} options={[
+            { value: 'S', label: 'S · Table 13' }, { value: 'M', label: 'M · Table 13' },
+            { value: 'L', label: 'L · Table 13' }, { value: 'Custom', label: 'Custom measurements' },
+          ]} />
         </label>
         <div className="grid grid-cols-2 gap-3">
           {BUNKA_MEASUREMENT_FIELDS.map(([key, label, min, max]) => <label key={key} className="block text-sm">{label} (cm)

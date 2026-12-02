@@ -1,6 +1,7 @@
 import { prepareArtwork } from '../../utils/decalDrawing';
 import React, { useState, useRef, useEffect } from 'react';
 import { useCloStore } from '../../store/useCloStore';
+import { Select } from './Select';
 import {
   GRAPHIC_PRESETS,
   FASHION_FONTS,
@@ -249,33 +250,31 @@ export const DecalToolModal: React.FC<DecalToolModalProps> = ({ isOpen, onClose 
                   <label className="text-xs font-semibold text-slate-300 block mb-1">
                     Fashion Font Style
                   </label>
-                  <select
+                  <Select
+                    aria-label="Fashion font style"
                     value={selectedFontId}
-                    onChange={(e) => setSelectedFontId(e.target.value)}
+                    onChange={setSelectedFontId}
+                    options={FASHION_FONTS.map((font) => ({ value: font.id, label: font.name }))}
                     className="w-full px-3 py-2 bg-[#1c202a] border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:border-blue-500"
-                  >
-                    {FASHION_FONTS.map((font) => (
-                      <option key={font.id} value={font.id}>
-                        {font.name}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
 
                 <div>
                   <label className="text-xs font-semibold text-slate-300 block mb-1">
                     Target View
                   </label>
-                  <select
+                  <Select
+                    aria-label="Target view"
                     value={textTargetView}
-                    onChange={(e) => setTextTargetView(e.target.value as any)}
+                    onChange={(view) => setTextTargetView(view as typeof textTargetView)}
+                    options={[
+                      { value: 'front', label: 'Front Chest / Center' },
+                      { value: 'back', label: 'Back Upper / Center' },
+                      { value: 'leftSleeve', label: 'Left Sleeve' },
+                      { value: 'rightSleeve', label: 'Right Sleeve' },
+                    ]}
                     className="w-full px-3 py-2 bg-[#1c202a] border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:border-blue-500"
-                  >
-                    <option value="front">Front Chest / Center</option>
-                    <option value="back">Back Upper / Center</option>
-                    <option value="leftSleeve">Left Sleeve</option>
-                    <option value="rightSleeve">Right Sleeve</option>
-                  </select>
+                  />
                 </div>
               </div>
 
@@ -504,18 +503,18 @@ export const DecalToolModal: React.FC<DecalToolModalProps> = ({ isOpen, onClose 
                   <div className="grid grid-cols-3 gap-3">
                     <div>
                       <label className="text-[11px] text-slate-400 block mb-1">Blend Mode</label>
-                      <select
+                      <Select
+                        aria-label="Blend mode"
                         value={selectedDecal.blendMode}
-                        onChange={(e) =>
-                          updateDecal(selectedDecal.id, { blendMode: e.target.value as any })
-                        }
+                        onChange={(mode) => updateDecal(selectedDecal.id, { blendMode: mode as typeof selectedDecal.blendMode })}
+                        options={[
+                          { value: 'normal', label: 'Normal' },
+                          { value: 'multiply', label: 'Multiply (Fabric Inset)' },
+                          { value: 'screen', label: 'Screen (Light Tint)' },
+                          { value: 'overlay', label: 'Overlay' },
+                        ]}
                         className="w-full px-2 py-1.5 bg-[#1c202a] border border-slate-700 rounded-lg text-xs text-white"
-                      >
-                        <option value="normal">Normal</option>
-                        <option value="multiply">Multiply (Fabric Inset)</option>
-                        <option value="screen">Screen (Light Tint)</option>
-                        <option value="overlay">Overlay</option>
-                      </select>
+                      />
                     </div>
 
                     <div>

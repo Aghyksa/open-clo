@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { Upload, Ruler, Check } from 'lucide-react';
 import { Dialog } from './Dialog';
+import { Select } from './Select';
 import { parsePatternSvg, candidatesToPatternPieces, type PatternImportResult, type PatternImportCandidate } from '../../utils/patternImport';
 import { createDefaultProject, normalizeProject } from '../../utils/projectData';
 import { useWorkspaceStore, workspaceRequest } from '../../store/useWorkspaceStore';
@@ -169,7 +170,8 @@ export function PatternImportDialog({ onClose }: { onClose: () => void }) {
       </section>
       <section className="mt-6" aria-label="Choose pattern panels"><div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold">2. Choose your panels ({selected.size} selected)</h3><input aria-label="Find an imported panel" placeholder="Find panel or page" value={query} onChange={(event) => setQuery(event.target.value)} className="account-input max-w-56 !mt-0" /></div>
         <div className="flex flex-wrap gap-4 items-center mt-3 text-xs">
-          {pages.length > 1 && <label className="flex items-center gap-2">Original page<select aria-label="Original pattern page" value={sourcePage} onChange={(event) => setSourcePage(event.currentTarget.value)} className="border border-stone-300 rounded px-2 py-1 bg-white"><option value="all">All pages</option>{pages.map((page) => <option key={page} value={page}>Page {page}</option>)}</select></label>}
+          {pages.length > 1 && <label className="flex items-center gap-2">Original page<Select tone="light" aria-label="Original pattern page" value={sourcePage} onChange={setSourcePage} className="border border-stone-300 rounded px-2 py-1 bg-white"
+            options={[{ value: 'all', label: 'All pages' }, ...pages.map((page) => ({ value: page, label: `Page ${page}` }))]} /></label>}
           <label className="flex items-center gap-2"><input type="checkbox" checked={selectedOnly} onChange={(event) => setSelectedOnly(event.currentTarget.checked)} className="accent-teal-800" />Show selected cards only</label>
         </div>
         <SourceOverview key={`${filename}:${sourcePage}:${result.widthMm}`} panels={overviewPanels} numbers={panelNumbers} selected={selected} disabled={busy || !!preparedProject} onToggle={togglePanel} />

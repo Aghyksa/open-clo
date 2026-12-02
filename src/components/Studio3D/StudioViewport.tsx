@@ -8,6 +8,7 @@ import type { MeshGroup } from '../../utils/patternMesh';
 import type { ClothWorkerRequest, ClothWorkerResponse } from '../../workers/clothProtocol';
 import type { StudioLightingPreset } from '../../types/cad';
 import { Download, RotateCcw, Maximize2 } from 'lucide-react';
+import { Select } from '../UI/Select';
 import { getPatternColorZone } from '../../utils/patternGeometry';
 
 function disposeGarment(scene: THREE.Scene, group: THREE.Group | null) {
@@ -459,10 +460,9 @@ export const StudioViewport: React.FC = () => {
     <div className="absolute top-14 left-3 right-3 z-20 flex items-center justify-between gap-2 text-[11px]">
       <button onClick={() => setMockupScene(mockupScene === 'floating-360' ? 'ghost' : 'floating-360')} aria-pressed={mockupScene === 'floating-360'}
         className="flex items-center gap-1 bg-[#151820]/90 text-slate-200 px-2 py-1.5 rounded-md"><RotateCcw className="w-3 h-3" />{mockupScene === 'floating-360' ? 'Stop rotation' : 'Rotate'}</button>
-      <select aria-label="Preview lighting" value={lightingPreset} onChange={(e) => setLightingPreset(e.target.value as StudioLightingPreset)}
-        className="bg-[#151820]/90 text-slate-200 rounded-md px-2 py-1.5">
-        <option value="ecommerce-white">Soft studio</option><option value="moody-dark">Dark studio</option><option value="warm-editorial">Warm studio</option>
-      </select>
+      <Select aria-label="Preview lighting" value={lightingPreset} onChange={(value) => setLightingPreset(value as StudioLightingPreset)}
+        className="bg-[#151820]/90 text-slate-200 rounded-md px-2 py-1.5"
+        options={[{ value: 'ecommerce-white', label: 'Soft studio' }, { value: 'moody-dark', label: 'Dark studio' }, { value: 'warm-editorial', label: 'Warm studio' }]} />
     </div>
     {(status === 'empty' || status === 'unavailable' || status === 'error') && <div className="absolute inset-0 flex flex-col gap-3 items-center justify-center px-8 text-center text-sm text-stone-500">
       {status === 'empty' ? 'Choose a garment or draw a pattern piece to see its 3D preview.' : errorMessage}

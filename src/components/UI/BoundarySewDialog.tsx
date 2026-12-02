@@ -5,6 +5,7 @@ import { getBoundaryChain, matchSeamChains, type BoundarySelection, type ChainSe
 import { getPatternBounds, getPatternEdgeLength } from '../../utils/patternGeometry';
 import { STITCH_PRESETS } from '../../utils/patternPresets';
 import { Dialog } from './Dialog';
+import { Select } from './Select';
 
 const inputClass = 'w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm disabled:opacity-50';
 type BoundaryForm = { pieceId: string; start: string; end: string; direction: 'forward' | 'backward'; from: string; to: string };
@@ -67,9 +68,8 @@ function BoundaryCard({ label, pieces, form, onChange, chain, error }: {
   return <fieldset className="min-w-0 border border-stone-300 rounded-xl p-4 space-y-3">
     <legend className="px-2 font-semibold">{label}</legend>
     <label className="block text-sm space-y-1">Panel
-      <select className={inputClass} value={form.pieceId} onChange={(event) => onChange(initialBoundary(event.currentTarget.value))} required>
-        {pieces.map((item) => <option key={item.id} value={item.id} disabled={item.locked}>{item.name}{item.locked ? ' (locked)' : ''}</option>)}
-      </select>
+      <Select tone="light" className={inputClass} value={form.pieceId} onChange={(pieceId) => onChange(initialBoundary(pieceId))}
+        options={pieces.map((item) => ({ value: item.id, label: `${item.name}${item.locked ? ' (locked)' : ''}`, disabled: item.locked }))} />
     </label>
     {piece && <>
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -93,13 +93,13 @@ function BoundaryCard({ label, pieces, form, onChange, chain, error }: {
         </label>
       </div>
       <label className="block text-sm space-y-1">Follow the edge numbers
-        <select value={form.direction} className={inputClass} onChange={(event) => {
-          const direction = event.currentTarget.value as BoundaryForm['direction'];
+        <Select tone="light" value={form.direction} className={inputClass} onChange={(value) => {
+          const direction = value as BoundaryForm['direction'];
           update({ direction, from: direction === 'forward' ? '0' : '100', to: direction === 'forward' ? '100' : '0' });
-        }}>
-          <option value="forward">Forward (+1, wrap after the last edge)</option>
-          <option value="backward">Backward (−1, wrap before edge 1)</option>
-        </select>
+        }} options={[
+          { value: 'forward', label: 'Forward (+1, wrap after the last edge)' },
+          { value: 'backward', label: 'Backward (−1, wrap before edge 1)' },
+        ]} />
       </label>
       <details className="text-sm"><summary className="cursor-pointer text-stone-600">Partial first / last edge</summary>
         <p className="text-xs text-stone-500 mt-2 mb-3">0% is an edge’s numbered start; 100% is its end. Backward boundaries start at 100% and finish at 0%.</p>
@@ -150,9 +150,8 @@ export function BoundarySewDialog({ onClose, onSewn }: { onClose: () => void; on
       {difference > .1 && <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="status">
         One boundary is {difference.toFixed(1)} cm longer. Check that this is intentional ease or gathering before sewing. The pattern dimensions stay the same.
       </p>}
-      <label className="block text-sm space-y-1">Stitch type<select value={stitch} onChange={(event) => setStitch(event.currentTarget.value as StitchType)} className={inputClass}>
-        {STITCH_PRESETS.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
-      </select></label>
+      <label className="block text-sm space-y-1">Stitch type<Select tone="light" value={stitch} onChange={(value) => setStitch(value as StitchType)} className={inputClass}
+        options={STITCH_PRESETS.map((preset) => ({ value: preset.id, label: preset.name }))} /></label>
       {error && <p className="text-red-700 text-sm" role="alert">{error}</p>}
       <div className="flex flex-wrap gap-3 justify-between items-center">
         <p className="text-xs text-stone-500">{preview.count ? `${preview.count} matching sewing segments` : 'Select valid boundaries to continue.'}</p>

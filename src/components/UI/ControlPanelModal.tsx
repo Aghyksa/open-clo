@@ -2,6 +2,7 @@ import React, { useState, useRef } from 'react';
 import { useCloStore } from '../../store/useCloStore';
 import { GARMENT_TEMPLATES } from '../../utils/patternPresets';
 import type { CloProject } from '../../types/cad';
+import { Select } from './Select';
 import {
   FolderKanban,
   Plus,
@@ -253,17 +254,13 @@ export const ControlPanelModal: React.FC<ControlPanelModalProps> = ({ isOpen, on
                   <label className="block text-[11px] font-semibold text-slate-400 mb-1">
                     Starting Fashion Block / Garment
                   </label>
-                  <select
+                  <Select
+                    aria-label="Starting garment"
                     value={selectedTemplate}
-                    onChange={(e) => setSelectedTemplate(e.target.value)}
-                    className="w-full bg-[#12141a] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
-                  >
-                    {GARMENT_TEMPLATES.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({t.category}) — {t.piecesCount} Pieces
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setSelectedTemplate}
+                    options={GARMENT_TEMPLATES.map((t) => ({ value: t.id, label: `${t.name} (${t.category}) — ${t.piecesCount} Pieces` }))}
+                    className="w-full bg-[#12141a] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+                  />
                 </div>
               </div>
 

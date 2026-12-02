@@ -212,8 +212,8 @@ export const App: React.FC = () => {
             <Compass className="w-3.5 h-3.5 text-blue-400" /> Tool:{' '}
             <strong className="text-slate-200">{TOOLS.find((tool) => tool.id === activeTool)?.name}</strong>
           </span>
-          <span className="text-slate-600">|</span>
-          <span className="flex items-center gap-1.5">
+          <span className="text-slate-600 max-sm:hidden">|</span>
+          <span className="flex items-center gap-1.5 max-sm:hidden">
             <Scissors className="w-3.5 h-3.5 text-indigo-400" /> Template:{' '}
             <strong className="text-slate-200">{GARMENT_TEMPLATES.find((template) => template.id === activeTemplateId)?.name || 'Imported pattern'}</strong>
           </span>

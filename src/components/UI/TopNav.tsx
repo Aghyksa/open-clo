@@ -3,6 +3,7 @@ import { useCloStore } from '../../store/useCloStore';
 import { exportPatternsToSvgWithAssets, GARMENT_TEMPLATES, FABRIC_PRESETS, FASHION_COLOR_PALETTES } from '../../utils/patternPresets';
 import { downloadFile } from '../../utils/download';
 import { PatternDraftDialog } from './PatternDraftDialog';
+import { Select } from './Select';
 import {
   Shirt,
   Download,
@@ -147,19 +148,17 @@ export const TopNav: React.FC<TopNavProps> = ({ onOpenControlPanel, onOpenHelp }
         </button>
         {showDraft && <PatternDraftDialog onClose={() => setShowDraft(false)} />}
         {/* Garment Template Select */}
-        <select
+        <Select
           value={activeTemplateId}
-          onChange={(e) => loadPreset(e.target.value)}
-          className="bg-[#1a1d26] text-slate-200 text-xs px-2.5 py-1.5 rounded-lg border border-slate-700/80 focus:outline-none focus:border-blue-500 font-medium cursor-pointer min-w-[140px] sm:min-w-0 max-w-[240px] basis-[140px] sm:basis-auto flex-1 sm:flex-none order-1 sm:order-none"
+          onChange={loadPreset}
+          aria-label="Garment template"
           title="Switch Garment Template"
-        >
-          {activeTemplateId === 'custom-pattern' && <option value="custom-pattern">Custom pattern</option>}
-          {GARMENT_TEMPLATES.map((tmpl) => (
-            <option key={tmpl.id} value={tmpl.id}>
-              {tmpl.icon} {tmpl.name}
-            </option>
-          ))}
-        </select>
+          options={[
+            ...(activeTemplateId === 'custom-pattern' ? [{ value: 'custom-pattern', label: 'Custom pattern' }] : []),
+            ...GARMENT_TEMPLATES.map((tmpl) => ({ value: tmpl.id, label: tmpl.name })),
+          ]}
+          className="bg-[#1a1d26] text-slate-200 text-xs px-2.5 py-1.5 rounded-lg border border-slate-700/80 focus:outline-none focus:border-blue-500 font-medium min-w-[140px] sm:min-w-[180px] max-w-[240px] basis-[140px] sm:basis-auto flex-1 sm:flex-none order-1 sm:order-none"
+        />
 
         {/* Fabric / Material Picker */}
         <div>

@@ -30,6 +30,7 @@ import {
   Crosshair,
 } from 'lucide-react';
 import type { GraphicDecal } from '../../types/cad';
+import { Select } from './Select';
 
 type InspectorTab = 'style' | 'decals' | 'fabric' | 'specs' | 'seams';
 
@@ -297,17 +298,13 @@ ${decals
                 </span>
               </div>
 
-              <select
+              <Select
+                aria-label="Garment template"
                 value={activeTemplateId}
-                onChange={(e) => loadPreset(e.target.value)}
+                onChange={loadPreset}
+                options={GARMENT_TEMPLATES.map((t) => ({ value: t.id, label: t.name }))}
                 className="w-full bg-[#1c202b] text-slate-200 p-2.5 rounded-lg border border-slate-700/80 focus:outline-none focus:border-blue-500 text-xs font-medium"
-              >
-                {GARMENT_TEMPLATES.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
 
             {/* Multi-Zone Color Blocking */}
@@ -598,20 +595,18 @@ ${decals
                       {selectedDecal.blendMode === 'multiply' ? 'Fabric Inked' : selectedDecal.blendMode}
                     </span>
                   </div>
-                  <select
+                  <Select
+                    aria-label="Print inking blend mode"
                     value={selectedDecal.blendMode}
-                    onChange={(e) =>
-                      updateDecal(selectedDecal.id, {
-                        blendMode: e.target.value as GraphicDecal['blendMode'],
-                      })
-                    }
+                    onChange={(mode) => updateDecal(selectedDecal.id, { blendMode: mode as GraphicDecal['blendMode'] })}
+                    options={[
+                      { value: 'multiply', label: 'Multiply (Realistic Screenprint Ink)' },
+                      { value: 'normal', label: 'Normal (Solid Vinyl / Heat Transfer)' },
+                      { value: 'screen', label: 'Screen (Discharge Ink / Glow)' },
+                      { value: 'overlay', label: 'Overlay (Vintage Faded Wash)' },
+                    ]}
                     className="w-full bg-[#1c202b] text-slate-200 p-2 rounded-lg border border-slate-700/80 text-xs focus:outline-none focus:border-blue-500"
-                  >
-                    <option value="multiply">Multiply (Realistic Screenprint Ink)</option>
-                    <option value="normal">Normal (Solid Vinyl / Heat Transfer)</option>
-                    <option value="screen">Screen (Discharge Ink / Glow)</option>
-                    <option value="overlay">Overlay (Vintage Faded Wash)</option>
-                  </select>
+                  />
                 </div>
 
                 {/* Scale Slider */}
@@ -723,20 +718,16 @@ ${decals
               <label className="block text-[11px] font-semibold text-slate-400 mb-1.5 uppercase tracking-wider">
                 Fabric Material Preset
               </label>
-              <select
+              <Select
+                aria-label="Fabric material preset"
                 value={currentMaterial.id}
-                onChange={(e) => {
-                  const found = FABRIC_PRESETS.find((m) => m.id === e.target.value);
+                onChange={(id) => {
+                  const found = FABRIC_PRESETS.find((m) => m.id === id);
                   if (found) setMaterial(found);
                 }}
+                options={FABRIC_PRESETS.map((m) => ({ value: m.id, label: `${m.name} (${m.density} g/m²)` }))}
                 className="w-full bg-[#1c202b] text-slate-200 p-2.5 rounded-lg border border-slate-700/80 focus:outline-none focus:border-blue-500 text-xs"
-              >
-                {FABRIC_PRESETS.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} ({m.density} g/m²)
-                  </option>
-                ))}
-              </select>
+              />
             </div>
 
             {/* Textile Properties */}
@@ -840,17 +831,13 @@ ${decals
 
               <div>
                 <label className="block text-[10px] text-slate-400 mb-1">Stitch Type (ISO)</label>
-                <select
+                <Select
+                  aria-label="Stitch type"
                   value={stitchSettings.defaultType}
-                  onChange={(e) => setDefaultStitchType(e.target.value as any)}
+                  onChange={(type) => setDefaultStitchType(type as typeof stitchSettings.defaultType)}
+                  options={STITCH_PRESETS.map((st) => ({ value: st.id, label: `${st.name} (${st.code})` }))}
                   className="w-full bg-[#1c202b] text-slate-200 p-2 rounded-lg border border-slate-700/80 text-xs focus:outline-none"
-                >
-                  {STITCH_PRESETS.map((st) => (
-                    <option key={st.id} value={st.id}>
-                      {st.name} ({st.code})
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
 
               <div className="flex items-center justify-between pt-1">
