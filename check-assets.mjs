@@ -87,7 +87,7 @@ try {
   assert.equal((await upload(Buffer.alloc(MAX_ASSET_BYTES + 1), alice.cookie)).status, 413);
   async function* oversizedStream() {
     const chunk = Buffer.alloc(1024 ** 2);
-    for (let i = 0; i < 25; i++) yield chunk;
+    for (let i = 0; i <= MAX_ASSET_BYTES / chunk.length; i++) yield chunk;
   }
   assert.equal((await upload(oversizedStream(), alice.cookie, { duplex: 'half' })).status, 413);
   const tooManyPixels = Buffer.from(png);
@@ -165,7 +165,7 @@ try {
   assert.equal((await getAsset(recent.id, alice.cookie, 'HEAD')).status, 404, 'startup collects old unreferenced artwork');
   const expectedHash = createHash('sha256').update(png).digest('hex');
   assert.deepEqual(await readdir(databasePath + '.assets'), [expectedHash]);
-  console.log(`assets check OK in ${Math.round(performance.now() - start)} ms: PNG/JPEG/WebP, 24 MiB / 64 MP / 1 GiB limits, owner isolation, backups and copies, 24-hour collection`);
+  console.log(`assets check OK in ${Math.round(performance.now() - start)} ms: PNG/JPEG/WebP, ${MAX_ASSET_BYTES / 2 ** 20} MiB / 64 MP / 1 GiB limits, owner isolation, backups and copies, 24-hour collection`);
 } finally {
   database?.close();
   await close();

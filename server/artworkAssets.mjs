@@ -4,7 +4,7 @@ import { open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-export const MAX_ASSET_BYTES = 24 * 1024 * 1024;
+export const MAX_ASSET_BYTES = 95 * 1024 * 1024;
 export const ASSET_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?!\s)/;
 const MAX_PIXELS = 64_000_000;
 const QUOTA_BYTES = 1024 ** 3;
@@ -150,7 +150,7 @@ export function createArtworkAssets(db, databasePath) {
       return missing;
     },
     async upload(request, owner, assertSession) {
-      const tooLarge = () => new AssetError(413, 'Artwork uploads must be 24 MB or smaller.');
+      const tooLarge = () => new AssetError(413, `Artwork uploads must be ${MAX_ASSET_BYTES / 2 ** 20} MB or smaller.`);
       if (Number(request.headers['content-length']) > MAX_ASSET_BYTES) throw tooLarge();
       const staged = filePath('upload-' + randomUUID());
       const hash = createHash('sha256');

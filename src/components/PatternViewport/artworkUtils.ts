@@ -144,7 +144,7 @@ async function encodeArtwork(img: HTMLImageElement, isSvg: boolean, isPhoto: boo
       if (blob && blob.size <= MAX_ARTWORK_ASSET_BYTES) return blob;
       ratio *= 0.75;
     }
-    throw new Error('Could not fit the artwork within the 24 MB upload limit.');
+    throw new Error(`Could not fit the artwork within the ${MAX_ARTWORK_ASSET_BYTES / 2 ** 20} MB upload limit.`);
   } finally { canvas.width = canvas.height = 1; }
 }
 
@@ -185,7 +185,7 @@ export function uploadPieceArtwork(file: File, onUpload: () => void): Promise<Pl
       onUpload();
       const { id } = await workspaceRequest<{ id: string }>('/assets', 'POST', original);
       if (typeof id !== 'string' || !ARTWORK_ASSET_ID.test(id)) throw new Error('The server did not confirm the artwork upload.');
-      const limit = sizeLimited ? '24 MB' : '64 megapixels';
+      const limit = sizeLimited ? `${MAX_ARTWORK_ASSET_BYTES / 2 ** 20} MB` : '64 megapixels';
       const notice = sizeLimited || pixelLimited ? `Artwork was re-encoded to fit the ${limit} upload limit.` : undefined;
       return { ...artwork, dataUrl, assetId: id, notice };
     } catch (error) {
