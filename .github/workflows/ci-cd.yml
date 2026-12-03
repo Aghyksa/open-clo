@@ -86,7 +86,7 @@ jobs:
           docker exec "$container" node --check /app/server/main.mjs
           port="$(docker port "$container" 3001/tcp)"
           base="http://127.0.0.1:${port##*:}"
-          curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 "$base/healthz"
+          curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 1 "$base/healthz"
           test "$(curl -fsS "$base/healthz")" = healthy
           test "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/projects")" = 401
           asset="$(curl -fsS "$base/" | sed -nE 's/.*src="([^"]+\.js)".*/\1/p')"
